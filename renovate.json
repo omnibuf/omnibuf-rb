@@ -2,5 +2,20 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
     "github>omnibuf/.github"
+  ],
+  "packageRules": [
+    {
+      "description": "Preserve explicit multi-version Ruby 3.3 and 3.4 build steps in release.yml",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "matchFileNames": [
+        ".github/workflows/release.yml"
+      ],
+      "matchPackageNames": [
+        "ruby"
+      ],
+      "enabled": false
+    }
   ]
 }
