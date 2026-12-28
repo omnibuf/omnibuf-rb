@@ -1,0 +1,194 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Full CI & Conformance Gate
+    runs-on: ubuntu-26.04
+    env:
+      MISE_DISABLE_TOOLS: ruby,protobuf
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Ruby
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.4'
+          bundler-cache: true
+
+      - name: Install rust, buf, and just via mise
+        uses: jdx/mise-action@v5
+        with:
+          install_args: rust buf just
+
+      - name: Install conformance-runner
+        run: |
+          mise use -g go@1.27
+          GOBIN="$HOME/.local/bin" mise exec -- go install github.com/omnibuf/omnibuf-go/cmd/conformance-runner@v0.2.17
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Run full CI suite
+        run: just ci
+
+  build-gems:
+    name: Build Gem (${{ matrix.platform }})
+    needs: verify
+    runs-on: ${{ matrix.runner }}
+    env:
+      MISE_DISABLE_TOOLS: ruby,buf,just,protobuf
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: ruby
+            runner: ubuntu-26.04
+          - platform: x86_64-linux
+            runner: ubuntu-24.04
+          - platform: aarch64-linux
+            runner: ubuntu-24.04-arm
+          - platform: arm64-darwin
+            runner: macos-latest
+          - platform: x86_64-darwin
+            runner: macos-15-intel
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust via mise
+        if: matrix.platform != 'ruby'
+        uses: jdx/mise-action@v5
+        with:
+          install_args: rust
+
+      - name: Build native extension for Ruby 3.3
+        if: matrix.platform != 'ruby'
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.3'
+
+      - name: Compile and verify Ruby 3.3 native binary
+        if: matrix.platform != 'ruby'
+        shell: bash
+        run: |
+          set -euo pipefail
+          RUBY_BIN="$(command -v ruby)"
+          DLEXT="$("$RUBY_BIN" -rrbconfig -e 'print RbConfig::CONFIG["DLEXT"]')"
+          (cd ext/omnibuf_native && RUBY="$RUBY_BIN" cargo build --release)
+          mkdir -p lib/omnibuf/3.3
+          if [[ -f ext/omnibuf_native/target/release/libomnibuf_native.dylib ]]; then
+            cp ext/omnibuf_native/target/release/libomnibuf_native.dylib "lib/omnibuf/3.3/omnibuf_native.${DLEXT}"
+          else
+            cp ext/omnibuf_native/target/release/libomnibuf_native.so "lib/omnibuf/3.3/omnibuf_native.${DLEXT}"
+          fi
+          ruby -I lib -e 'require "omnibuf"; raise "native ext failed to load on Ruby 3.3" unless OmniBuf.native?'
+
+      - name: Setup Ruby 3.4
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.4'
+
+      - name: Compile and verify Ruby 3.4 native binary
+        if: matrix.platform != 'ruby'
+        shell: bash
+        run: |
+          set -euo pipefail
+          RUBY_BIN="$(command -v ruby)"
+          DLEXT="$("$RUBY_BIN" -rrbconfig -e 'print RbConfig::CONFIG["DLEXT"]')"
+          (cd ext/omnibuf_native && cargo clean -p omnibuf_native && RUBY="$RUBY_BIN" cargo build --release)
+          mkdir -p lib/omnibuf/3.4
+          if [[ -f ext/omnibuf_native/target/release/libomnibuf_native.dylib ]]; then
+            cp ext/omnibuf_native/target/release/libomnibuf_native.dylib "lib/omnibuf/3.4/omnibuf_native.${DLEXT}"
+          else
+            cp ext/omnibuf_native/target/release/libomnibuf_native.so "lib/omnibuf/3.4/omnibuf_native.${DLEXT}"
+          fi
+          ruby -I lib -e 'require "omnibuf"; raise "native ext failed to load on Ruby 3.4" unless OmniBuf.native?'
+
+      - name: Build gem package
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p pkg
+          GEM_VER=""
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
+            GEM_VER="${GITHUB_REF_NAME#v}"
+          fi
+          if [[ "${{ matrix.platform }}" == "ruby" ]]; then
+            OMNIBUF_GEM_VERSION="$GEM_VER" OMNIBUF_GEM_PLATFORM="" gem build omnibuf.gemspec
+          else
+            OMNIBUF_GEM_VERSION="$GEM_VER" OMNIBUF_GEM_PLATFORM="${{ matrix.platform }}" gem build omnibuf.gemspec
+          fi
+          mv omnibuf-*.gem pkg/
+          ls -lh pkg/*.gem
+
+      - name: Upload gem artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: gem-${{ matrix.platform }}
+          path: pkg/*.gem
+
+  publish:
+    name: Publish to RubyGems.org and GitHub Releases
+    needs: build-gems
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-26.04
+    permissions:
+      id-token: write
+      contents: write
+    steps:
+      - name: Download built gem artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: gem-*
+          path: pkg
+          merge-multiple: true
+
+      - name: Setup Ruby
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.4'
+
+      - name: Configure RubyGems Trusted Publishing credentials
+        uses: rubygems/configure-rubygems-credentials@v2
+
+      - name: Push gems to RubyGems.org
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          for gem_file in pkg/*.gem; do
+            echo "Publishing ${gem_file} to RubyGems.org..."
+            if output=$(gem push "$gem_file" 2>&1); then
+              echo "$output"
+            elif echo "$output" | grep -qi "repushing of gem versions is not allowed"; then
+              echo "Already published: ${gem_file} (skipping)"
+            else
+              echo "$output" >&2
+              exit 1
+            fi
+          done
+
+      - name: Generate SHA-256 checksums and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          (cd pkg && sha256sum *.gem > checksums.txt)
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "$TAG" -R omnibuf/omnibuf-rb >/dev/null 2>&1; then
+            gh release upload "$TAG" pkg/* --clobber -R omnibuf/omnibuf-rb
+          else
+            gh release create "$TAG" pkg/* --title "$TAG" --generate-notes -R omnibuf/omnibuf-rb
+          fi

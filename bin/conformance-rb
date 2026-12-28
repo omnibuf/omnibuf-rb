@@ -1,0 +1,286 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+$LOAD_PATH.unshift(File.expand_path("../lib", __dir__))
+$LOAD_PATH.unshift(File.expand_path("../gen", __dir__))
+
+require "omnibuf"
+require_relative "../test/support/conformance_models"
+
+HAS_PROTOBUF = begin
+  require "google/protobuf/descriptor_pb"
+  require "omnibuf/bench/peer_pb"
+  require "omnibuf/conformance/conformance_pb"
+  require "omnibuf/conformance/editions_2023_pb"
+  require "omnibuf/conformance/editions_2024_pb"
+  require "omnibuf/conformance/editions_2026_pb"
+  true
+rescue LoadError
+  false
+end
+
+MAX_FRAME_BYTES = 16 * 1024 * 1024
+WIRE_FORMAT_JSON = 2
+TIER_PLUGIN = 1
+TIER_PROTOBUF_TYPES = 2
+TIER_ANNOTATED_STRUCT = 3
+TIER_BLIND = 4
+
+$stdin.binmode
+$stdout.binmode
+$stdout.sync = true
+$stderr.sync = true
+
+def read_exact(io, count)
+  return "".b if count == 0
+
+  buf = String.new(capacity: count, encoding: Encoding::BINARY)
+  while buf.bytesize < count
+    chunk = io.read(count - buf.bytesize)
+    break if chunk.nil? || chunk.empty?
+
+    buf << chunk
+  end
+  buf
+end
+
+def handle_blind(req)
+  resp = OmniBufConformance::ConformanceFrameResponse.new
+  payload = req.omnibuf_payload
+  if req.requested_output_format == WIRE_FORMAT_JSON
+    begin
+      resp.json_payload = OmniBuf.decode_blind_json(payload, allow_nan: false, fallback_on_non_finite: true)
+    rescue OmniBuf::DecodeError => e
+      resp.parse_error = e.message
+    end
+  else
+    begin
+      OmniBuf.decode_blind(payload)
+    rescue OmniBuf::DecodeError => e
+      resp.parse_error = e.message
+    end
+  end
+  resp
+end
+
+def build_stale_struct(msg_type)
+  case msg_type
+  when "omnibuf.bench.PeerUpdate"
+    OmniBufConformance::PeerUpdate.new(
+      asn: 999,
+      router_id: "stale",
+      active: true,
+      tags: ["stale"],
+      location: OmniBufConformance::Location.new(region: "stale", city: "stale"),
+      neighbors: [OmniBufConformance::Neighbor.new(peer_asn: 999, router: "stale")]
+    )
+  when "omnibuf.conformance.TreeNode"
+    OmniBufConformance::TreeNode.new(
+      id: 999,
+      name: "stale",
+      primary: OmniBufConformance::TreeNode.new(id: 888, name: "stale-child"),
+      children: [OmniBufConformance::TreeNode.new],
+      branches: [OmniBufConformance::TreeNode.new],
+      labels: { "stale" => 1 }
+    )
+  when "omnibuf.conformance.NestedCluster"
+    OmniBufConformance::NestedCluster.new(
+      cluster_name: "stale",
+      racks: [OmniBufConformance::NestedRack.new(rack_id: 999, zone: "stale")],
+      epoch: 999
+    )
+  else
+    OmniBufConformance::TestAllTypes.new(
+      f1_uint32: 999,
+      f5_bool: true,
+      f6_string: "stale",
+      f8_sub_msg: OmniBufConformance::AllTypesSubMsg.new(id: 999, label: "stale"),
+      f9_string_arr: ["stale"],
+      f12_map_str_uint: { "stale" => 1 }
+    )
+  end
+end
+
+def handle_annotated_struct(req)
+  resp = OmniBufConformance::ConformanceFrameResponse.new
+  target = build_stale_struct(req.message_type)
+  begin
+    OmniBuf.unmarshal(req.omnibuf_payload, target, merge: false)
+  rescue OmniBuf::DecodeError => e
+    resp.parse_error = e.message
+    return resp
+  end
+
+  begin
+    resp.omnibuf_payload = OmniBuf.marshal(target, deterministic: true, self_describing: req.self_describing)
+  rescue OmniBuf::EncodeError => e
+    resp.serialize_error = e.message
+  end
+  resp
+end
+
+def build_stale_proto(msg_type)
+  case msg_type
+  when "omnibuf.bench.PeerUpdate"
+    Omnibuf::Bench::PeerUpdate.new(
+      asn: 999_999,
+      router_id: "stale-router",
+      active: true,
+      tags: ["stale"],
+      prefixes: [999],
+      location: Omnibuf::Bench::Location.new(region: "stale", city: "stale-city"),
+      neighbors: [Omnibuf::Bench::Neighbor.new(peer_asn: 999, router: "stale")],
+      sequence: 999_999
+    )
+  when "omnibuf.conformance.TestAllTypes"
+    Omnibuf::Conformance::TestAllTypes.new(
+      f1_uint32: 999_999,
+      f5_bool: true,
+      f6_string: "stale",
+      f7_bytes: "\xFF".b,
+      f8_sub_msg: Omnibuf::Conformance::AllTypesSubMsg.new(id: 999, label: "stale", flag: true, score: -9),
+      f9_string_arr: ["stale"],
+      f10_uint32_arr: [999],
+      f11_sub_msg_arr: [Omnibuf::Conformance::AllTypesSubMsg.new(id: 999)],
+      f12_map_str_uint: { "stale" => 999 },
+      f20_overflow_str: "stale"
+    )
+  when "omnibuf.conformance.TestEditions2023"
+    Omnibuf::Conformance::TestEditions2023.new(
+      explicit_int: 999,
+      explicit_bool: true,
+      explicit_string: "stale",
+      explicit_bytes: "\xFF".b,
+      explicit_double: 1.5,
+      status: 2,
+      implicit_count: 999,
+      implicit_flag: true,
+      child: Omnibuf::Conformance::Editions2023Child.new(id: 999, note: "stale-child"),
+      delimited_child: Omnibuf::Conformance::Editions2023Child.new(id: 888, note: "stale-delim"),
+      packed_vals: [999],
+      expanded_vals: [888],
+      scores: { "stale" => 999 },
+      choice_text: "stale-choice"
+    )
+  when "omnibuf.conformance.TestEditions2024"
+    Omnibuf::Conformance::TestEditions2024.new(
+      explicit_int: 999,
+      explicit_bool: true,
+      explicit_string: "stale",
+      explicit_bytes: "\xFF".b,
+      explicit_double: 1.5,
+      status: 2,
+      implicit_count: 999,
+      implicit_flag: true,
+      child: Omnibuf::Conformance::Editions2024Child.new(id: 999, note: "stale-child"),
+      delimited_child: Omnibuf::Conformance::Editions2024Child.new(id: 888, note: "stale-delim"),
+      packed_vals: [999],
+      expanded_vals: [888],
+      scores: { "stale" => 999 },
+      choice_text: "stale-choice"
+    )
+  when "omnibuf.conformance.TestEditions2026"
+    Omnibuf::Conformance::TestEditions2026.new(
+      explicit_int: 999,
+      explicit_bool: true,
+      explicit_string: "stale",
+      explicit_bytes: "\xFF".b,
+      explicit_double: 1.5,
+      status: 2,
+      implicit_count: 999,
+      implicit_flag: true,
+      child: Omnibuf::Conformance::Editions2026Child.new(id: 999, note: "stale-child"),
+      delimited_child: Omnibuf::Conformance::Editions2026Child.new(id: 888, note: "stale-delim"),
+      packed_vals: [999],
+      expanded_vals: [888],
+      scores: { "stale" => 999 },
+      choice_text: "stale-choice"
+    )
+  end
+end
+
+def handle_protobuf_types(req)
+  resp = OmniBufConformance::ConformanceFrameResponse.new
+  unless HAS_PROTOBUF
+    resp.skipped = "google-protobuf gem not loaded"
+    return resp
+  end
+
+  pb = build_stale_proto(req.message_type)
+  if pb.nil?
+    resp.skipped = "protobuf types tier exercises PeerUpdate, TestAllTypes, and TestEditions2023/2024/2026"
+    return resp
+  end
+
+  begin
+    OmniBuf.unmarshal(req.omnibuf_payload, pb, merge: false)
+  rescue OmniBuf::DecodeError => e
+    resp.parse_error = e.message
+    return resp
+  end
+
+  begin
+    resp.omnibuf_payload = OmniBuf.marshal(pb, deterministic: true, self_describing: req.self_describing)
+  rescue OmniBuf::EncodeError => e
+    resp.serialize_error = e.message
+  end
+  resp
+end
+
+def handle_request(req)
+  case req.tier
+  when TIER_BLIND
+    handle_blind(req)
+  when TIER_ANNOTATED_STRUCT
+    handle_annotated_struct(req)
+  when TIER_PROTOBUF_TYPES
+    handle_protobuf_types(req)
+  when TIER_PLUGIN
+    resp = OmniBufConformance::ConformanceFrameResponse.new
+    resp.skipped = "plugin tier not enabled in pure Ruby adapter"
+    resp
+  else
+    resp = OmniBufConformance::ConformanceFrameResponse.new
+    resp.runtime_error = "unsupported tier: #{req.tier}"
+    resp
+  end
+rescue StandardError => e
+  resp = OmniBufConformance::ConformanceFrameResponse.new
+  resp.runtime_error = "unhandled exception: #{e.class}: #{e.message}"
+  resp
+end
+
+loop do
+  len_buf = read_exact($stdin, 4)
+  exit(0) if len_buf.empty?
+
+  if len_buf.bytesize < 4
+    warn "conformance-rb: truncated frame length prefix"
+    exit(1)
+  end
+
+  size = len_buf.unpack1("V")
+  if size > MAX_FRAME_BYTES
+    warn "conformance-rb: frame size #{size} exceeds limit #{MAX_FRAME_BYTES}"
+    exit(1)
+  end
+
+  payload = read_exact($stdin, size)
+  if payload.bytesize < size
+    warn "conformance-rb: unexpected EOF reading frame payload"
+    exit(1)
+  end
+
+  begin
+    req = OmniBufConformance::ConformanceFrameRequest.unmarshal(payload)
+  rescue StandardError => e
+    warn "conformance-rb: decode request error: #{e.class}: #{e.message}"
+    exit(1)
+  end
+
+  resp = handle_request(req)
+  out = resp.to_omnibuf
+  $stdout.write([out.bytesize].pack("V"))
+  $stdout.write(out)
+  $stdout.flush
+end

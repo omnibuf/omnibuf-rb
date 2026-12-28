@@ -1,0 +1,198 @@
+{
+  "language": "ruby",
+  "runtime": "Ruby 3.4.4",
+  "platform": "darwin",
+  "arch": "arm64",
+  "cpu": "Apple M1 Pro",
+  "workload": "PeerUpdate",
+  "categories": [
+    {
+      "id": "encode",
+      "title": "Full Message Encode Speed",
+      "unit": "ns",
+      "results": [
+        {
+          "name": "OmniBuf (Native Rust Ext)",
+          "nsPerOp": 819,
+          "opsPerSec": 1221244,
+          "wireBytes": 365,
+          "highlight": true,
+          "baseline": true
+        },
+        {
+          "name": "OmniBuf (Pure Ruby)",
+          "nsPerOp": 29867,
+          "opsPerSec": 33482,
+          "wireBytes": 365,
+          "highlight": true
+        },
+        {
+          "name": "google-protobuf (C ext)",
+          "nsPerOp": 504,
+          "opsPerSec": 1982429,
+          "wireBytes": 341
+        },
+        {
+          "name": "JSON (stdlib)",
+          "nsPerOp": 1140,
+          "opsPerSec": 877131,
+          "wireBytes": 803
+        }
+      ]
+    },
+    {
+      "id": "decode",
+      "title": "Full Message Decode Speed",
+      "unit": "ns",
+      "results": [
+        {
+          "name": "OmniBuf (Native Rust Ext)",
+          "nsPerOp": 3571,
+          "opsPerSec": 280021,
+          "highlight": true,
+          "baseline": true
+        },
+        {
+          "name": "OmniBuf (Pure Ruby)",
+          "nsPerOp": 61895,
+          "opsPerSec": 16156,
+          "highlight": true
+        },
+        {
+          "name": "google-protobuf (C ext)",
+          "nsPerOp": 11094,
+          "opsPerSec": 90139
+        },
+        {
+          "name": "JSON (stdlib)",
+          "nsPerOp": 4884,
+          "opsPerSec": 204738
+        }
+      ]
+    },
+    {
+      "id": "lookup_city",
+      "title": "Read a Single Nested Field",
+      "unit": "ns",
+      "results": [
+        {
+          "name": "OmniBuf (Native Rust Ext)",
+          "nsPerOp": 668,
+          "opsPerSec": 1495999,
+          "highlight": true,
+          "baseline": true
+        },
+        {
+          "name": "OmniBuf (Pure Ruby)",
+          "nsPerOp": 10862,
+          "opsPerSec": 92061,
+          "highlight": true
+        },
+        {
+          "name": "google-protobuf (C ext)",
+          "nsPerOp": 2091,
+          "opsPerSec": 478305
+        },
+        {
+          "name": "JSON (stdlib)",
+          "nsPerOp": 3168,
+          "opsPerSec": 315610
+        }
+      ]
+    },
+    {
+      "id": "mutate_sequence",
+      "title": "Selective Single-Field Mutation",
+      "unit": "ns",
+      "results": [
+        {
+          "name": "OmniBuf (Native Rust Ext)",
+          "nsPerOp": 1153,
+          "opsPerSec": 867529,
+          "highlight": true,
+          "baseline": true
+        },
+        {
+          "name": "OmniBuf (Pure Ruby)",
+          "nsPerOp": 27859,
+          "opsPerSec": 35896,
+          "highlight": true
+        },
+        {
+          "name": "google-protobuf (C ext)",
+          "nsPerOp": 2769,
+          "opsPerSec": 361179
+        },
+        {
+          "name": "JSON (stdlib)",
+          "nsPerOp": 4480,
+          "opsPerSec": 223193
+        }
+      ]
+    },
+    {
+      "id": "encode_nested_shift",
+      "title": "Large Embedded Message Encode",
+      "unit": "ns",
+      "results": [
+        {
+          "name": "OmniBuf (Native Rust Ext)",
+          "nsPerOp": 2558,
+          "opsPerSec": 390865,
+          "wireBytes": 39255,
+          "highlight": true,
+          "baseline": true
+        },
+        {
+          "name": "OmniBuf (Pure Ruby)",
+          "nsPerOp": 38798,
+          "opsPerSec": 25774,
+          "wireBytes": 39255,
+          "highlight": true
+        },
+        {
+          "name": "google-protobuf (C ext)",
+          "nsPerOp": 2858,
+          "opsPerSec": 349879,
+          "wireBytes": 39227
+        },
+        {
+          "name": "JSON (stdlib)",
+          "nsPerOp": 6065,
+          "opsPerSec": 164874,
+          "wireBytes": 39681
+        }
+      ]
+    },
+    {
+      "id": "mutate_embedded_grow",
+      "title": "Embedded Message Growth",
+      "unit": "ns",
+      "results": [
+        {
+          "name": "OmniBuf (Native Rust Ext)",
+          "nsPerOp": 3607,
+          "opsPerSec": 277240,
+          "highlight": true,
+          "baseline": true
+        },
+        {
+          "name": "OmniBuf (Pure Ruby)",
+          "nsPerOp": 36485,
+          "opsPerSec": 27409,
+          "highlight": true
+        },
+        {
+          "name": "google-protobuf (C ext)",
+          "nsPerOp": 7853,
+          "opsPerSec": 127333
+        },
+        {
+          "name": "JSON (stdlib)",
+          "nsPerOp": 16618,
+          "opsPerSec": 60177
+        }
+      ]
+    }
+  ]
+}

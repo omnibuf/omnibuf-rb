@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ci:
+    name: Ruby & Rust Native Ext CI (Ruby ${{ matrix.ruby }})
+    runs-on: ubuntu-26.04
+    env:
+      MISE_DISABLE_TOOLS: ruby,protobuf
+    strategy:
+      fail-fast: false
+      matrix:
+        ruby: ['3.3', '3.4']
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Ruby
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: ${{ matrix.ruby }}
+          bundler-cache: true
+
+      - name: Install rust, buf, and just via mise
+        uses: jdx/mise-action@v5
+        with:
+          install_args: rust buf just
+
+      - name: Install conformance-runner
+        run: |
+          mise use -g go@1.27
+          GOBIN="$HOME/.local/bin" mise exec -- go install github.com/omnibuf/omnibuf-go/cmd/conformance-runner@v0.2.17
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Run full CI suite
+        run: just ci

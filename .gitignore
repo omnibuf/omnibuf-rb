@@ -1,0 +1,14 @@
+/.bundle/
+/pkg/
+/vendor/bundle/
+*.gem
+.DS_Store
+coverage/
+tmp/
+/ext/omnibuf_native/target/
+/ext/omnibuf_native/Makefile
+/ext/omnibuf_native/omnibuf_native.bundle
+/ext/omnibuf_native/omnibuf_native.so
+/lib/omnibuf/omnibuf_native.bundle
+/lib/omnibuf/omnibuf_native.so
+/lib/omnibuf/[0-9]*.[0-9]*/

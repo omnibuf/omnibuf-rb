@@ -1,0 +1,23 @@
+[package]
+name = "omnibuf_native"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+name = "omnibuf_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+itoa = "1.0"
+omnibuf_core = { package = "omnibuf", version = "0.1.16", default-features = false }
+ryu = "1.0"
+
+[build-dependencies]
+cc = "1.2"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

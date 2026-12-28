@@ -1,0 +1,58 @@
+============================================================================
+OmniBuf-Ruby Benchmark Suite (Ruby 3.4.4 / darwin-arm64 / Apple M1 Pro / native=true)
+Workload: 11-field PeerUpdate (365B OmniBuf, 341B Protobuf) + >16 KiB stress cases
+============================================================================
+
+### 1. Full Message Encode Speed
+
+| Codec / Operation | Latency (ns/op) | Throughput (ops/sec) | Wire Size (B) | vs Baseline |
+|---|---:|---:|---:|---:|
+| OmniBuf (Native Rust Ext) | 819 ns | 1,221,244 | 365 | 1.00x (baseline) |
+| OmniBuf (Pure Ruby) | 29,867 ns | 33,482 | 365 | 36.47x slower |
+| google-protobuf (C ext) | 504 ns | 1,982,429 | 341 | 1.62x faster |
+| JSON (stdlib) | 1,140 ns | 877,131 | 803 | 1.39x slower |
+
+### 2. Full Message Decode Speed
+
+| Codec / Operation | Latency (ns/op) | Throughput (ops/sec) | vs Baseline |
+|---|---:|---:|---:|
+| OmniBuf (Native Rust Ext) | 3,571 ns | 280,021 | 1.00x (baseline) |
+| OmniBuf (Pure Ruby) | 61,895 ns | 16,156 | 17.33x slower |
+| google-protobuf (C ext) | 11,094 ns | 90,139 | 3.11x slower |
+| JSON (stdlib) | 4,884 ns | 204,738 | 1.37x slower |
+
+### 3. Read a Single Nested Field
+
+| Codec / Operation | Latency (ns/op) | Throughput (ops/sec) | vs Baseline |
+|---|---:|---:|---:|
+| OmniBuf (Native Rust Ext) | 668 ns | 1,495,999 | 1.00x (baseline) |
+| OmniBuf (Pure Ruby) | 10,862 ns | 92,061 | 16.26x slower |
+| google-protobuf (C ext) | 2,091 ns | 478,305 | 3.13x slower |
+| JSON (stdlib) | 3,168 ns | 315,610 | 4.74x slower |
+
+### 4. Selective Single-Field Mutation
+
+| Codec / Operation | Latency (ns/op) | Throughput (ops/sec) | vs Baseline |
+|---|---:|---:|---:|
+| OmniBuf (Native Rust Ext) | 1,153 ns | 867,529 | 1.00x (baseline) |
+| OmniBuf (Pure Ruby) | 27,859 ns | 35,896 | 24.16x slower |
+| google-protobuf (C ext) | 2,769 ns | 361,179 | 2.40x slower |
+| JSON (stdlib) | 4,480 ns | 223,193 | 3.89x slower |
+
+### 5. Large Embedded Message Encode
+
+| Codec / Operation | Latency (ns/op) | Throughput (ops/sec) | Wire Size (B) | vs Baseline |
+|---|---:|---:|---:|---:|
+| OmniBuf (Native Rust Ext) | 2,558 ns | 390,865 | 39255 | 1.00x (baseline) |
+| OmniBuf (Pure Ruby) | 38,798 ns | 25,774 | 39255 | 15.17x slower |
+| google-protobuf (C ext) | 2,858 ns | 349,879 | 39227 | 1.12x slower |
+| JSON (stdlib) | 6,065 ns | 164,874 | 39681 | 2.37x slower |
+
+### 6. Embedded Message Growth
+
+| Codec / Operation | Latency (ns/op) | Throughput (ops/sec) | vs Baseline |
+|---|---:|---:|---:|
+| OmniBuf (Native Rust Ext) | 3,607 ns | 277,240 | 1.00x (baseline) |
+| OmniBuf (Pure Ruby) | 36,485 ns | 27,409 | 10.12x slower |
+| google-protobuf (C ext) | 7,853 ns | 127,333 | 2.18x slower |
+| JSON (stdlib) | 16,618 ns | 60,177 | 4.61x slower |
