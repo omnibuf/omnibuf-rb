@@ -7,6 +7,7 @@ GEM
   remote: https://rubygems.org/
   specs:
     ast (2.4.3)
+    drb (2.3.2)
     google-protobuf (4.37.1)
       rake (~> 13.3)
     google-protobuf (4.37.1-aarch64-linux-gnu)
@@ -28,7 +29,9 @@ GEM
     json (3.3.2)
     language_server-protocol (3.17.0.6)
     lint_roller (1.1.0)
-    minitest (5.27.0)
+    minitest (6.1.0)
+      drb (~> 2.0)
+      prism (>= 1.5, < 3)
     parallel (2.3.1)
     parser (3.3.14.0)
       ast (~> 2.4.1)
@@ -82,7 +85,7 @@ PLATFORMS
 
 DEPENDENCIES
   google-protobuf (~> 4.30)
-  minitest (~> 5.25)
+  minitest (~> 6.0)
   omnibuf!
   rake (~> 13.2)
   rubocop (~> 1.75)
