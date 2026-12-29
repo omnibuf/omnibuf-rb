@@ -165,6 +165,8 @@ jobs:
 
       - name: Configure RubyGems Trusted Publishing credentials
         uses: rubygems/configure-rubygems-credentials@v2.2.0
+        with:
+          owner: "260206"
 
       - name: Push gems to RubyGems.org
         shell: bash
