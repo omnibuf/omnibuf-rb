@@ -6,8 +6,8 @@ use omnibuf_core::blind::{
 
 use crate::NativeError;
 use crate::ruby_ffi::{
-    VALUE, make_bin_str, make_utf8_str_already_valid, ob_ary_new_capa, ob_ary_push, ob_dbl2num,
-    ob_gc_guard, ob_hash_aset, ob_hash_new_capa, ob_i64_to_num, ob_qfalse, ob_qtrue, ob_u64_to_num,
+    VALUE, gc_guard, make_bin_str, make_utf8_str_already_valid, ob_ary_new_capa, ob_ary_push,
+    ob_dbl2num, ob_hash_aset, ob_hash_new_capa, ob_i64_to_num, ob_qfalse, ob_qtrue, ob_u64_to_num,
 };
 
 fn map_has_non_finite(map: &BTreeMap<String, BlindValue>) -> bool {
@@ -180,8 +180,9 @@ fn blind_value_to_ruby(val: &BlindValue, bytes_as_base64: bool) -> VALUE {
             for item in items {
                 let v = blind_value_to_ruby(item, bytes_as_base64);
                 unsafe { ob_ary_push(ary, v) };
+                gc_guard(v);
             }
-            unsafe { ob_gc_guard(ary) };
+            gc_guard(ary);
             ary
         }
         BlindValue::Object(map) => blind_map_to_ruby(map, bytes_as_base64),
@@ -195,10 +196,11 @@ fn blind_map_to_ruby(map: &BTreeMap<String, BlindValue>, bytes_as_base64: bool) 
         let rv = blind_value_to_ruby(v, bytes_as_base64);
         unsafe {
             ob_hash_aset(h, rk, rv);
-            ob_gc_guard(rk);
         }
+        gc_guard(rk);
+        gc_guard(rv);
     }
-    unsafe { ob_gc_guard(h) };
+    gc_guard(h);
     h
 }
 

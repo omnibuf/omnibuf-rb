@@ -6,10 +6,10 @@ use omnibuf_core::wire::{
 
 use crate::NativeError;
 use crate::ruby_ffi::{
-    VALUE, fast_i64_to_num, fast_qfalse, fast_qnil, fast_qtrue, fast_u64_to_num, is_nil,
+    VALUE, fast_i64_to_num, fast_qfalse, fast_qnil, fast_qtrue, fast_u64_to_num, gc_guard, is_nil,
     make_bin_str, make_utf8_str_checked, ob_array_p, ob_ary_new_capa, ob_ary_push,
-    ob_ary_push_u64s, ob_dbl2num, ob_gc_guard, ob_hash_aset, ob_hash_new_capa, ob_hash_p,
-    ob_ivar_get, ob_ivar_set, ob_obj_alloc, ob_obj_class, ob_str_new_utf8_ascii,
+    ob_ary_push_u64s, ob_dbl2num, ob_hash_aset, ob_hash_new_capa, ob_hash_p, ob_ivar_get,
+    ob_ivar_set, ob_obj_alloc, ob_obj_class, ob_obj_is_kind_of, ob_str_new_utf8_ascii,
 };
 use crate::schema::{ElemKind, FieldDef, FieldKind, ScalarKind, SchemaDef, with_schemas};
 use crate::simd::valid_bool_bytes_simd;
@@ -42,6 +42,13 @@ fn read_varint_at(raw: &[u8], pos: &mut usize) -> Result<u64, NativeError> {
         .ok_or_else(|| NativeError::Decode("omnibuf: truncated or invalid varint".into()))?;
     *pos += n;
     Ok(v)
+}
+
+#[inline(always)]
+fn read_len_at(raw: &[u8], pos: &mut usize) -> Result<usize, NativeError> {
+    let v = read_varint_at(raw, pos)?;
+    usize::try_from(v)
+        .map_err(|_| NativeError::Decode("omnibuf: length exceeds platform address space".into()))
 }
 
 #[inline(always)]
@@ -154,12 +161,12 @@ fn read_scalar_val(raw: &[u8], pos: &mut usize, kind: ScalarKind) -> Result<VALU
             Ok(unsafe { ob_dbl2num(v) })
         }
         ScalarKind::String => {
-            let len = read_varint_at(raw, pos)? as usize;
+            let len = read_len_at(raw, pos)?;
             let bytes = read_bytes_slice(raw, pos, len)?;
             make_utf8_str_checked(bytes).map_err(|e| NativeError::Decode(e.into()))
         }
         ScalarKind::Bytes => {
-            let len = read_varint_at(raw, pos)? as usize;
+            let len = read_len_at(raw, pos)?;
             let bytes = read_bytes_slice(raw, pos, len)?;
             Ok(make_bin_str(bytes))
         }
@@ -178,7 +185,7 @@ fn read_elem_val(
     match elem {
         ElemKind::Scalar(s) => read_scalar_val(raw, pos, s),
         ElemKind::SubMsg(sub_id) => {
-            let len = read_varint_at(raw, pos)? as usize;
+            let len = read_len_at(raw, pos)?;
             let body = read_bytes_slice(raw, pos, len)?;
             decode_new_object(body, schemas, sub_id, depth + 1, limits)
         }
@@ -202,8 +209,10 @@ fn assign_oneof_field(schema: &SchemaDef, obj: VALUE, f: &FieldDef, val: VALUE) 
             }
         }
         unsafe { ob_hash_aset(h, group_sym, f.attr_sym) };
+        gc_guard(h);
     }
     unsafe { ob_ivar_set(obj, f.ivar_id, val) };
+    gc_guard(val);
 }
 
 fn decode_into_object(
@@ -305,7 +314,7 @@ fn decode_into_object(
                 mark_seen(fidx, &mut seen_mask, &mut seen_overflow);
             }
             FieldKind::SubMsg(sub_id) => {
-                let len = read_varint_at(raw, &mut pos)? as usize;
+                let len = read_len_at(raw, &mut pos)?;
                 let body = read_bytes_slice(raw, &mut pos, len)?;
                 let sub_schema = &schemas[sub_id];
                 let existing = if !is_fresh || is_seen(fidx, seen_mask, &seen_overflow) {
@@ -328,6 +337,7 @@ fn decode_into_object(
                     } else {
                         unsafe { ob_ivar_set(obj, f.ivar_id, child) };
                     }
+                    gc_guard(child);
                 }
                 mark_seen(fidx, &mut seen_mask, &mut seen_overflow);
             }
@@ -337,7 +347,7 @@ fn decode_into_object(
                         "omnibuf: nesting depth limit exceeded".into(),
                     ));
                 }
-                let len = read_varint_at(raw, &mut pos)? as usize;
+                let len = read_len_at(raw, &mut pos)?;
                 let body = read_bytes_slice(raw, &mut pos, len)?;
                 if body.len() < 2 {
                     return Err(NativeError::Decode(
@@ -351,7 +361,7 @@ fn decode_into_object(
                     ));
                 }
                 let mut bpos = 1usize;
-                let count = read_varint_at(body, &mut bpos)? as usize;
+                let count = read_len_at(body, &mut bpos)?;
                 let rem = body.len() - bpos;
                 if count == 0 {
                     if rem != 0 {
@@ -434,8 +444,10 @@ fn decode_into_object(
                         let item =
                             read_elem_val(body, &mut bpos, schemas, elem_kind, depth + 1, limits)?;
                         unsafe { ob_ary_push(ary, item) };
+                        gc_guard(item);
                     }
                 }
+                gc_guard(ary);
                 if bpos != body.len() {
                     return Err(NativeError::Decode(
                         "omnibuf: trailing bytes in WireArray".into(),
@@ -449,7 +461,7 @@ fn decode_into_object(
                         "omnibuf: nesting depth limit exceeded".into(),
                     ));
                 }
-                let len = read_varint_at(raw, &mut pos)? as usize;
+                let len = read_len_at(raw, &mut pos)?;
                 let body = read_bytes_slice(raw, &mut pos, len)?;
                 if body.len() < 3 {
                     return Err(NativeError::Decode(
@@ -460,7 +472,7 @@ fn decode_into_object(
                     return Err(NativeError::Decode("omnibuf: WireMap type mismatch".into()));
                 }
                 let mut bpos = 2usize;
-                let count = read_varint_at(body, &mut bpos)? as usize;
+                let count = read_len_at(body, &mut bpos)?;
                 let rem = body.len() - bpos;
                 if count == 0 {
                     if rem != 0 {
@@ -501,8 +513,10 @@ fn decode_into_object(
                     let k = read_scalar_val(body, &mut bpos, key)?;
                     let v = read_elem_val(body, &mut bpos, schemas, val_kind, depth + 1, limits)?;
                     unsafe { ob_hash_aset(h, k, v) };
-                    unsafe { ob_gc_guard(k) };
+                    gc_guard(k);
+                    gc_guard(v);
                 }
+                gc_guard(h);
                 if bpos != body.len() {
                     return Err(NativeError::Decode(
                         "omnibuf: trailing bytes in WireMap".into(),
@@ -546,7 +560,7 @@ fn decode_into_object(
         }
     }
 
-    unsafe { ob_gc_guard(obj) };
+    gc_guard(obj);
     Ok(())
 }
 
@@ -600,22 +614,6 @@ pub fn decode_with_schema(
     with_schemas(|schemas| decode_new_object(raw, schemas, schema_id, 0, &mut limits))
 }
 
-pub fn decode_slice_with_schema(
-    schema_id: usize,
-    raw: &[u8],
-    start: usize,
-    end: usize,
-    max_depth: usize,
-    max_elements: usize,
-) -> Result<VALUE, NativeError> {
-    if start > end || end > raw.len() {
-        return Err(NativeError::Decode(
-            "omnibuf: decode slice bounds out of range".into(),
-        ));
-    }
-    decode_with_schema(schema_id, &raw[start..end], max_depth, max_elements)
-}
-
 pub fn decode_into_with_schema(
     schema_id: usize,
     target: VALUE,
@@ -633,10 +631,18 @@ pub fn decode_into_with_schema(
         let schema = schemas
             .get(schema_id)
             .ok_or_else(|| NativeError::Decode("omnibuf: invalid schema_id".into()))?;
+        if unsafe { ob_obj_class(target) } != schema.klass
+            && unsafe { ob_obj_is_kind_of(target, schema.klass) } == 0
+        {
+            return Err(NativeError::Decode(
+                "omnibuf: target object class mismatch".into(),
+            ));
+        }
         if !merge {
             reset_object_fields(schema, target);
         }
         decode_into_object(raw, schemas, schema_id, target, 0, &mut limits, false)?;
+        gc_guard(target);
         Ok(target)
     })
 }

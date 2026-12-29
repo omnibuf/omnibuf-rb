@@ -6,18 +6,38 @@ mod ruby_ffi;
 mod schema;
 mod simd;
 
+use std::cell::RefCell;
 use std::ffi::{c_int, c_void};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use omnibuf_core::wire::MAX_NESTING_DEPTH;
 use ruby_ffi::{
-    ID, RB_PASS_KEYWORDS, VALUE, intern_cstr, ob_const_get, ob_define_method, ob_define_module,
-    ob_define_module_under, ob_define_singleton_method, ob_funcallv, ob_funcallv_kw, ob_hash_aref,
-    ob_hash_p, ob_ivar_get, ob_keyword_given_p, ob_nil_p, ob_num2i64, ob_obj_class, ob_qnil,
-    ob_raise, ob_string_p, ob_test, ob_try_num2u64, ob_u64_to_num, rstring_bytes,
+    ID, RB_PASS_KEYWORDS, VALUE, fast_try_num2i64, gc_guard, intern_cstr, ob_const_get,
+    ob_define_method, ob_define_module, ob_define_module_under, ob_define_singleton_method,
+    ob_funcallv, ob_funcallv_kw, ob_hash_lookup, ob_hash_p, ob_ivar_get, ob_keyword_given_p,
+    ob_nil_p, ob_obj_class, ob_qnil, ob_raise, ob_string_p, ob_test, ob_try_num2u64, ob_u64_to_num,
+    rstring_bytes,
 };
 
 const DEFAULT_MAX_ELEMENTS: usize = 1_048_576;
+const MAX_RETAINED_INPUT_CAP: usize = 262_144;
+
+thread_local! {
+    static DECODE_INPUT_BUF: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(4096));
+}
+
+struct InputBufGuard<'a> {
+    buf: &'a mut Vec<u8>,
+}
+
+impl Drop for InputBufGuard<'_> {
+    fn drop(&mut self) {
+        if self.buf.capacity() > MAX_RETAINED_INPUT_CAP {
+            self.buf.clear();
+            self.buf.shrink_to(4096);
+        }
+    }
+}
 
 pub enum NativeError {
     Decode(String),
@@ -72,11 +92,104 @@ fn unwrap_or_raise(res: Result<VALUE, NativeError>) -> VALUE {
 }
 
 #[inline(always)]
-fn require_string<'a>(v: VALUE) -> Result<&'a [u8], NativeError> {
+fn require_i64_decode(v: VALUE, msg: &str) -> Result<i64, NativeError> {
+    fast_try_num2i64(v).ok_or_else(|| NativeError::Decode(msg.into()))
+}
+
+#[inline(always)]
+fn require_i64_encode(v: VALUE, msg: &str) -> Result<i64, NativeError> {
+    fast_try_num2i64(v).ok_or_else(|| NativeError::Encode(msg.into()))
+}
+
+#[inline(always)]
+fn require_usize_decode(v: VALUE, msg: &str) -> Result<usize, NativeError> {
+    let n = require_i64_decode(v, msg)?;
+    usize::try_from(n).map_err(|_| NativeError::Decode(msg.into()))
+}
+
+#[inline(always)]
+fn require_usize_encode(v: VALUE, msg: &str) -> Result<usize, NativeError> {
+    let n = require_i64_encode(v, msg)?;
+    usize::try_from(n).map_err(|_| NativeError::Encode(msg.into()))
+}
+
+/// Copies a Ruby String into a bounded thread-local Rust scratch buffer before running `f`,
+/// ensuring no borrowed pointer into Ruby's RSTRING_PTR survives across GC or compaction.
+#[inline(always)]
+fn with_copied_string<R>(
+    v: VALUE,
+    f: impl FnOnce(&[u8]) -> Result<R, NativeError>,
+) -> Result<R, NativeError> {
     if unsafe { ob_string_p(v) } == 0 {
         return Err(NativeError::Decode("omnibuf: expected String".into()));
     }
-    Ok(unsafe { rstring_bytes(v) })
+    DECODE_INPUT_BUF.with(|cell| {
+        if let Ok(mut buf) = cell.try_borrow_mut() {
+            let guard = InputBufGuard { buf: &mut buf };
+            guard.buf.clear();
+            guard.buf.extend_from_slice(unsafe { rstring_bytes(v) });
+            gc_guard(v);
+            f(guard.buf.as_slice())
+        } else {
+            let owned = unsafe { rstring_bytes(v) }.to_vec();
+            gc_guard(v);
+            f(&owned)
+        }
+    })
+}
+
+/// Copies `v[start..end]` into a bounded thread-local Rust scratch buffer before running `f`.
+#[inline(always)]
+fn with_copied_string_slice<R>(
+    v: VALUE,
+    start: i64,
+    end: i64,
+    f: impl FnOnce(&[u8], usize) -> Result<R, NativeError>,
+) -> Result<R, NativeError> {
+    if unsafe { ob_string_p(v) } == 0 {
+        return Err(NativeError::Decode("omnibuf: expected String".into()));
+    }
+    let s = usize::try_from(start)
+        .map_err(|_| NativeError::Decode("omnibuf: slice bounds out of range".into()))?;
+    let e = usize::try_from(end)
+        .map_err(|_| NativeError::Decode("omnibuf: slice bounds out of range".into()))?;
+    DECODE_INPUT_BUF.with(|cell| {
+        if let Ok(mut buf) = cell.try_borrow_mut() {
+            let guard = InputBufGuard { buf: &mut buf };
+            let raw = unsafe { rstring_bytes(v) };
+            if s > e || e > raw.len() {
+                gc_guard(v);
+                return Err(NativeError::Decode(
+                    "omnibuf: slice bounds out of range".into(),
+                ));
+            }
+            guard.buf.clear();
+            guard.buf.extend_from_slice(&raw[s..e]);
+            gc_guard(v);
+            f(guard.buf.as_slice(), s)
+        } else {
+            let raw = unsafe { rstring_bytes(v) };
+            if s > e || e > raw.len() {
+                gc_guard(v);
+                return Err(NativeError::Decode(
+                    "omnibuf: slice bounds out of range".into(),
+                ));
+            }
+            let owned = raw[s..e].to_vec();
+            gc_guard(v);
+            f(&owned, s)
+        }
+    })
+}
+
+#[inline(always)]
+fn copy_string_to_vec(v: VALUE) -> Result<Vec<u8>, NativeError> {
+    if unsafe { ob_string_p(v) } == 0 {
+        return Err(NativeError::Decode("omnibuf: expected String".into()));
+    }
+    let out = unsafe { rstring_bytes(v) }.to_vec();
+    gc_guard(v);
+    Ok(out)
 }
 
 #[inline(always)]
@@ -87,7 +200,7 @@ fn opaque_has_replacement(reps: VALUE, field_num_v: VALUE) -> bool {
     if unsafe { ob_hash_p(reps) } == 0 {
         return false;
     }
-    unsafe { ob_nil_p(ob_hash_aref(reps, field_num_v)) == 0 }
+    unsafe { ob_nil_p(ob_hash_lookup(reps, field_num_v)) == 0 }
 }
 
 // ============================================================================
@@ -124,7 +237,7 @@ unsafe extern "C" fn rb_fast_msg_unmarshal(argc: c_int, argv: *const VALUE, klas
         && let Some(schema_id) = schema::lookup_schema_by_class(klass)
     {
         let raw_v = unsafe { *argv };
-        let res = require_string(raw_v).and_then(|raw| {
+        let res = with_copied_string(raw_v, |raw| {
             decode::decode_with_schema(schema_id, raw, MAX_NESTING_DEPTH, DEFAULT_MAX_ELEMENTS)
         });
         return unwrap_or_raise(res);
@@ -154,25 +267,32 @@ unsafe extern "C" fn rb_fast_opaque_submessage(recv: VALUE, field_num_v: VALUE) 
             let ivar_start = IVAR_START.load(Ordering::Relaxed);
             let ivar_end = IVAR_END.load(Ordering::Relaxed);
             let buf_v = unsafe { ob_ivar_get(recv, ivar_buf) };
-            let start = unsafe { ob_num2i64(ob_ivar_get(recv, ivar_start)) };
-            let end = unsafe { ob_num2i64(ob_ivar_get(recv, ivar_end)) };
-            let field_num = unsafe { ob_num2i64(field_num_v) };
-            let res = require_string(buf_v).and_then(|raw| {
-                opaque::opaque_submsg_obj(
-                    OPAQUE_CLASS.load(Ordering::Relaxed),
-                    buf_v,
-                    raw,
-                    start,
-                    end,
-                    field_num,
-                    opaque::OpaqueIvars {
-                        buf: ivar_buf,
-                        start: ivar_start,
-                        end: ivar_end,
-                        reps: ivar_reps,
-                    },
-                )
-            });
+            let res = (|| {
+                let start = require_i64_decode(
+                    unsafe { ob_ivar_get(recv, ivar_start) },
+                    "omnibuf: invalid start_pos",
+                )?;
+                let end = require_i64_decode(
+                    unsafe { ob_ivar_get(recv, ivar_end) },
+                    "omnibuf: invalid end_pos",
+                )?;
+                let field_num = require_i64_decode(field_num_v, "omnibuf: invalid field number")?;
+                with_copied_string_slice(buf_v, start, end, |slice, base_offset| {
+                    opaque::opaque_submsg_obj(
+                        OPAQUE_CLASS.load(Ordering::Relaxed),
+                        buf_v,
+                        slice,
+                        base_offset,
+                        field_num,
+                        opaque::OpaqueIvars {
+                            buf: ivar_buf,
+                            start: ivar_start,
+                            end: ivar_end,
+                            reps: ivar_reps,
+                        },
+                    )
+                })
+            })();
             return unwrap_or_raise(res);
         }
     }
@@ -191,12 +311,20 @@ unsafe extern "C" fn rb_fast_opaque_get_string(recv: VALUE, field_num_v: VALUE) 
         let reps = unsafe { ob_ivar_get(recv, IVAR_REPS.load(Ordering::Relaxed)) };
         if !opaque_has_replacement(reps, field_num_v) {
             let buf_v = unsafe { ob_ivar_get(recv, IVAR_BUF.load(Ordering::Relaxed)) };
-            let start =
-                unsafe { ob_num2i64(ob_ivar_get(recv, IVAR_START.load(Ordering::Relaxed))) };
-            let end = unsafe { ob_num2i64(ob_ivar_get(recv, IVAR_END.load(Ordering::Relaxed))) };
-            let field_num = unsafe { ob_num2i64(field_num_v) };
-            let res = require_string(buf_v)
-                .and_then(|raw| opaque::get_string(raw, start, end, field_num));
+            let res = (|| {
+                let start = require_i64_decode(
+                    unsafe { ob_ivar_get(recv, IVAR_START.load(Ordering::Relaxed)) },
+                    "omnibuf: invalid start_pos",
+                )?;
+                let end = require_i64_decode(
+                    unsafe { ob_ivar_get(recv, IVAR_END.load(Ordering::Relaxed)) },
+                    "omnibuf: invalid end_pos",
+                )?;
+                let field_num = require_i64_decode(field_num_v, "omnibuf: invalid field number")?;
+                with_copied_string_slice(buf_v, start, end, |slice, _| {
+                    opaque::get_string(slice, field_num)
+                })
+            })();
             return unwrap_or_raise(res);
         }
     }
@@ -215,12 +343,20 @@ unsafe extern "C" fn rb_fast_opaque_get_uint64(recv: VALUE, field_num_v: VALUE) 
         let reps = unsafe { ob_ivar_get(recv, IVAR_REPS.load(Ordering::Relaxed)) };
         if !opaque_has_replacement(reps, field_num_v) {
             let buf_v = unsafe { ob_ivar_get(recv, IVAR_BUF.load(Ordering::Relaxed)) };
-            let start =
-                unsafe { ob_num2i64(ob_ivar_get(recv, IVAR_START.load(Ordering::Relaxed))) };
-            let end = unsafe { ob_num2i64(ob_ivar_get(recv, IVAR_END.load(Ordering::Relaxed))) };
-            let field_num = unsafe { ob_num2i64(field_num_v) };
-            let res = require_string(buf_v)
-                .and_then(|raw| opaque::get_uint64(raw, start, end, field_num));
+            let res = (|| {
+                let start = require_i64_decode(
+                    unsafe { ob_ivar_get(recv, IVAR_START.load(Ordering::Relaxed)) },
+                    "omnibuf: invalid start_pos",
+                )?;
+                let end = require_i64_decode(
+                    unsafe { ob_ivar_get(recv, IVAR_END.load(Ordering::Relaxed)) },
+                    "omnibuf: invalid end_pos",
+                )?;
+                let field_num = require_i64_decode(field_num_v, "omnibuf: invalid field number")?;
+                with_copied_string_slice(buf_v, start, end, |slice, _| {
+                    opaque::get_uint64(slice, field_num)
+                })
+            })();
             return unwrap_or_raise(res);
         }
     }
@@ -245,21 +381,26 @@ unsafe extern "C" fn rb_fast_opaque_get_submessage(
             && let Some(schema_id) = schema::lookup_schema_by_class(msg_klass)
         {
             let buf_v = unsafe { ob_ivar_get(recv, IVAR_BUF.load(Ordering::Relaxed)) };
-            let start =
-                unsafe { ob_num2i64(ob_ivar_get(recv, IVAR_START.load(Ordering::Relaxed))) };
-            let end = unsafe { ob_num2i64(ob_ivar_get(recv, IVAR_END.load(Ordering::Relaxed))) };
-            let field_num = unsafe { ob_num2i64(field_num_v) };
-            let res = require_string(buf_v).and_then(|raw| {
-                opaque::decode_submsg(
-                    raw,
-                    start,
-                    end,
-                    field_num,
-                    schema_id,
-                    MAX_NESTING_DEPTH,
-                    DEFAULT_MAX_ELEMENTS,
-                )
-            });
+            let res = (|| {
+                let start = require_i64_decode(
+                    unsafe { ob_ivar_get(recv, IVAR_START.load(Ordering::Relaxed)) },
+                    "omnibuf: invalid start_pos",
+                )?;
+                let end = require_i64_decode(
+                    unsafe { ob_ivar_get(recv, IVAR_END.load(Ordering::Relaxed)) },
+                    "omnibuf: invalid end_pos",
+                )?;
+                let field_num = require_i64_decode(field_num_v, "omnibuf: invalid field number")?;
+                with_copied_string_slice(buf_v, start, end, |slice, _| {
+                    opaque::decode_submsg(
+                        slice,
+                        field_num,
+                        schema_id,
+                        MAX_NESTING_DEPTH,
+                        DEFAULT_MAX_ELEMENTS,
+                    )
+                })
+            })();
             return unwrap_or_raise(res);
         }
     }
@@ -277,16 +418,20 @@ unsafe extern "C" fn rb_fast_opaque_get_submessage(
 unsafe extern "C" fn rb_fast_opaque_marshal(argc: c_int, argv: *const VALUE, recv: VALUE) -> VALUE {
     if argc == 0 && NATIVE_ENABLED.load(Ordering::Relaxed) {
         let buf_v = unsafe { ob_ivar_get(recv, IVAR_BUF.load(Ordering::Relaxed)) };
-        let start = unsafe { ob_num2i64(ob_ivar_get(recv, IVAR_START.load(Ordering::Relaxed))) };
-        let end = unsafe { ob_num2i64(ob_ivar_get(recv, IVAR_END.load(Ordering::Relaxed))) };
         let reps = unsafe { ob_ivar_get(recv, IVAR_REPS.load(Ordering::Relaxed)) };
-        if unsafe { ob_nil_p(reps) } != 0 {
-            let empty_h = unsafe { ruby_ffi::ob_hash_new_capa(0) };
-            let res =
-                require_string(buf_v).and_then(|raw| opaque::splice(b"", raw, start, end, empty_h));
-            return unwrap_or_raise(res);
-        }
-        let res = require_string(buf_v).and_then(|raw| opaque::splice(b"", raw, start, end, reps));
+        let res = (|| {
+            let start = require_i64_decode(
+                unsafe { ob_ivar_get(recv, IVAR_START.load(Ordering::Relaxed)) },
+                "omnibuf: invalid start_pos",
+            )?;
+            let end = require_i64_decode(
+                unsafe { ob_ivar_get(recv, IVAR_END.load(Ordering::Relaxed)) },
+                "omnibuf: invalid end_pos",
+            )?;
+            with_copied_string_slice(buf_v, start, end, |slice, _| {
+                opaque::splice(b"", slice, reps)
+            })
+        })();
         return unwrap_or_raise(res);
     }
     let kw = if unsafe { ob_keyword_given_p() } != 0 {
@@ -324,12 +469,10 @@ unsafe extern "C" fn rb_define_schema_fields(
     schema_id_v: VALUE,
     fields_ary: VALUE,
 ) -> VALUE {
-    let schema_id = unsafe { ob_num2i64(schema_id_v) };
-    let res = if schema_id < 0 {
-        Err(NativeError::Encode("omnibuf: invalid schema_id".into()))
-    } else {
-        schema::define_schema_fields(schema_id as usize, fields_ary).map(|()| unsafe { ob_qnil() })
-    };
+    let res = (|| {
+        let schema_id = require_usize_encode(schema_id_v, "omnibuf: invalid schema_id")?;
+        schema::define_schema_fields(schema_id, fields_ary).map(|()| unsafe { ob_qnil() })
+    })();
     unwrap_or_raise(res)
 }
 
@@ -339,13 +482,11 @@ unsafe extern "C" fn rb_encode_schema(
     obj: VALUE,
     det_v: VALUE,
 ) -> VALUE {
-    let schema_id = unsafe { ob_num2i64(schema_id_v) };
     let det = unsafe { ob_test(det_v) } != 0;
-    let res = if schema_id < 0 {
-        Err(NativeError::Encode("omnibuf: invalid schema_id".into()))
-    } else {
-        encode::encode_with_schema(schema_id as usize, obj, det)
-    };
+    let res = (|| {
+        let schema_id = require_usize_encode(schema_id_v, "omnibuf: invalid schema_id")?;
+        encode::encode_with_schema(schema_id, obj, det)
+    })();
     unwrap_or_raise(res)
 }
 
@@ -356,14 +497,12 @@ unsafe extern "C" fn rb_encode_submsg_field(
     obj: VALUE,
     det_v: VALUE,
 ) -> VALUE {
-    let field_num = unsafe { ob_num2i64(field_num_v) };
-    let schema_id = unsafe { ob_num2i64(schema_id_v) };
     let det = unsafe { ob_test(det_v) } != 0;
-    let res = if schema_id < 0 {
-        Err(NativeError::Encode("omnibuf: invalid schema_id".into()))
-    } else {
-        encode::encode_submsg_field(field_num, schema_id as usize, obj, det)
-    };
+    let res = (|| {
+        let field_num = require_i64_encode(field_num_v, "omnibuf: invalid field number")?;
+        let schema_id = require_usize_encode(schema_id_v, "omnibuf: invalid schema_id")?;
+        encode::encode_submsg_field(field_num, schema_id, obj, det)
+    })();
     unwrap_or_raise(res)
 }
 
@@ -372,15 +511,17 @@ unsafe extern "C" fn rb_encode_uint64_field(
     field_num_v: VALUE,
     val_v: VALUE,
 ) -> VALUE {
-    let field_num = unsafe { ob_num2i64(field_num_v) };
-    let mut u: u64 = 0;
-    let res = if unsafe { ob_try_num2u64(val_v, &raw mut u) } == 0 {
-        Err(NativeError::Encode(
-            "omnibuf: expected non-negative Integer in uint64 range".into(),
-        ))
-    } else {
-        encode::encode_uint64_field(field_num, u)
-    };
+    let res = (|| {
+        let field_num = require_i64_encode(field_num_v, "omnibuf: invalid field number")?;
+        let mut u: u64 = 0;
+        if unsafe { ob_try_num2u64(val_v, &raw mut u) } == 0 {
+            Err(NativeError::Encode(
+                "omnibuf: expected non-negative Integer in uint64 range".into(),
+            ))
+        } else {
+            encode::encode_uint64_field(field_num, u)
+        }
+    })();
     unwrap_or_raise(res)
 }
 
@@ -391,23 +532,15 @@ unsafe extern "C" fn rb_decode_schema(
     max_depth_v: VALUE,
     max_elements_v: VALUE,
 ) -> VALUE {
-    let schema_id = unsafe { ob_num2i64(schema_id_v) };
-    let max_depth = unsafe { ob_num2i64(max_depth_v) };
-    let max_elements = unsafe { ob_num2i64(max_elements_v) };
-    let res = if schema_id < 0 || max_depth < 0 || max_elements < 0 {
-        Err(NativeError::Decode(
-            "omnibuf: invalid decode arguments".into(),
-        ))
-    } else {
-        require_string(raw_v).and_then(|raw| {
-            decode::decode_with_schema(
-                schema_id as usize,
-                raw,
-                max_depth as usize,
-                max_elements as usize,
-            )
+    let res = (|| {
+        let schema_id = require_usize_decode(schema_id_v, "omnibuf: invalid decode arguments")?;
+        let max_depth = require_usize_decode(max_depth_v, "omnibuf: invalid decode arguments")?;
+        let max_elements =
+            require_usize_decode(max_elements_v, "omnibuf: invalid decode arguments")?;
+        with_copied_string(raw_v, |raw| {
+            decode::decode_with_schema(schema_id, raw, max_depth, max_elements)
         })
-    };
+    })();
     unwrap_or_raise(res)
 }
 
@@ -420,27 +553,17 @@ unsafe extern "C" fn rb_decode_slice_schema(
     max_depth_v: VALUE,
     max_elements_v: VALUE,
 ) -> VALUE {
-    let schema_id = unsafe { ob_num2i64(schema_id_v) };
-    let start = unsafe { ob_num2i64(start_v) };
-    let end = unsafe { ob_num2i64(end_v) };
-    let max_depth = unsafe { ob_num2i64(max_depth_v) };
-    let max_elements = unsafe { ob_num2i64(max_elements_v) };
-    let res = if schema_id < 0 || start < 0 || end < 0 || max_depth < 0 || max_elements < 0 {
-        Err(NativeError::Decode(
-            "omnibuf: invalid decode arguments".into(),
-        ))
-    } else {
-        require_string(raw_v).and_then(|raw| {
-            decode::decode_slice_with_schema(
-                schema_id as usize,
-                raw,
-                start as usize,
-                end as usize,
-                max_depth as usize,
-                max_elements as usize,
-            )
+    let res = (|| {
+        let schema_id = require_usize_decode(schema_id_v, "omnibuf: invalid decode arguments")?;
+        let start = require_i64_decode(start_v, "omnibuf: invalid decode arguments")?;
+        let end = require_i64_decode(end_v, "omnibuf: invalid decode arguments")?;
+        let max_depth = require_usize_decode(max_depth_v, "omnibuf: invalid decode arguments")?;
+        let max_elements =
+            require_usize_decode(max_elements_v, "omnibuf: invalid decode arguments")?;
+        with_copied_string_slice(raw_v, start, end, |slice, _| {
+            decode::decode_with_schema(schema_id, slice, max_depth, max_elements)
         })
-    };
+    })();
     unwrap_or_raise(res)
 }
 
@@ -453,26 +576,16 @@ unsafe extern "C" fn rb_decode_into_schema(
     max_depth_v: VALUE,
     max_elements_v: VALUE,
 ) -> VALUE {
-    let schema_id = unsafe { ob_num2i64(schema_id_v) };
     let merge = unsafe { ob_test(merge_v) } != 0;
-    let max_depth = unsafe { ob_num2i64(max_depth_v) };
-    let max_elements = unsafe { ob_num2i64(max_elements_v) };
-    let res = if schema_id < 0 || max_depth < 0 || max_elements < 0 {
-        Err(NativeError::Decode(
-            "omnibuf: invalid decode arguments".into(),
-        ))
-    } else {
-        require_string(raw_v).and_then(|raw| {
-            decode::decode_into_with_schema(
-                schema_id as usize,
-                target,
-                raw,
-                merge,
-                max_depth as usize,
-                max_elements as usize,
-            )
+    let res = (|| {
+        let schema_id = require_usize_decode(schema_id_v, "omnibuf: invalid decode arguments")?;
+        let max_depth = require_usize_decode(max_depth_v, "omnibuf: invalid decode arguments")?;
+        let max_elements =
+            require_usize_decode(max_elements_v, "omnibuf: invalid decode arguments")?;
+        with_copied_string(raw_v, |raw| {
+            decode::decode_into_with_schema(schema_id, target, raw, merge, max_depth, max_elements)
         })
-    };
+    })();
     unwrap_or_raise(res)
 }
 
@@ -485,10 +598,12 @@ macro_rules! opaque_getter_fn {
             end_v: VALUE,
             field_num_v: VALUE,
         ) -> VALUE {
-            let start = unsafe { ob_num2i64(start_v) };
-            let end = unsafe { ob_num2i64(end_v) };
-            let field_num = unsafe { ob_num2i64(field_num_v) };
-            let res = require_string(raw_v).and_then(|raw| $target(raw, start, end, field_num));
+            let res = (|| {
+                let start = require_i64_decode(start_v, "omnibuf: invalid start_pos")?;
+                let end = require_i64_decode(end_v, "omnibuf: invalid end_pos")?;
+                let field_num = require_i64_decode(field_num_v, "omnibuf: invalid field number")?;
+                with_copied_string_slice(raw_v, start, end, |slice, _| $target(slice, field_num))
+            })();
             unwrap_or_raise(res)
         }
     };
@@ -507,7 +622,24 @@ opaque_getter_fn!(rb_opaque_get_fixed64, opaque::get_fixed64);
 opaque_getter_fn!(rb_opaque_get_sfixed64, opaque::get_sfixed64);
 opaque_getter_fn!(rb_opaque_get_float32, opaque::get_float32);
 opaque_getter_fn!(rb_opaque_get_float64, opaque::get_float64);
-opaque_getter_fn!(rb_opaque_locate_submsg, opaque::locate_submsg);
+
+unsafe extern "C" fn rb_opaque_locate_submsg(
+    _self: VALUE,
+    raw_v: VALUE,
+    start_v: VALUE,
+    end_v: VALUE,
+    field_num_v: VALUE,
+) -> VALUE {
+    let res = (|| {
+        let start = require_i64_decode(start_v, "omnibuf: invalid start_pos")?;
+        let end = require_i64_decode(end_v, "omnibuf: invalid end_pos")?;
+        let field_num = require_i64_decode(field_num_v, "omnibuf: invalid field number")?;
+        with_copied_string_slice(raw_v, start, end, |slice, base_offset| {
+            opaque::locate_submsg(slice, base_offset, field_num)
+        })
+    })();
+    unwrap_or_raise(res)
+}
 
 unsafe extern "C" fn rb_opaque_splice(
     _self: VALUE,
@@ -517,12 +649,14 @@ unsafe extern "C" fn rb_opaque_splice(
     end_v: VALUE,
     replacements_v: VALUE,
 ) -> VALUE {
-    let start = unsafe { ob_num2i64(start_v) };
-    let end = unsafe { ob_num2i64(end_v) };
-    let res = require_string(prefix_v).and_then(|prefix| {
-        require_string(raw_v)
-            .and_then(|raw| opaque::splice(prefix, raw, start, end, replacements_v))
-    });
+    let res = (|| {
+        let start = require_i64_decode(start_v, "omnibuf: invalid start_pos")?;
+        let end = require_i64_decode(end_v, "omnibuf: invalid end_pos")?;
+        let prefix = copy_string_to_vec(prefix_v)?;
+        with_copied_string_slice(raw_v, start, end, |slice, _| {
+            opaque::splice(&prefix, slice, replacements_v)
+        })
+    })();
     unwrap_or_raise(res)
 }
 
@@ -534,17 +668,14 @@ unsafe extern "C" fn rb_decode_blind(
     max_elements_v: VALUE,
 ) -> VALUE {
     let bytes_b64 = unsafe { ob_test(bytes_b64_v) } != 0;
-    let max_depth = unsafe { ob_num2i64(max_depth_v) };
-    let max_elements = unsafe { ob_num2i64(max_elements_v) };
-    let res = if max_depth < 0 || max_elements < 0 {
-        Err(NativeError::Decode(
-            "omnibuf: invalid blind decode options".into(),
-        ))
-    } else {
-        require_string(raw_v).and_then(|raw| {
-            blind::decode_blind(raw, bytes_b64, max_depth as usize, max_elements as usize)
+    let res = (|| {
+        let max_depth = require_usize_decode(max_depth_v, "omnibuf: invalid blind decode options")?;
+        let max_elements =
+            require_usize_decode(max_elements_v, "omnibuf: invalid blind decode options")?;
+        with_copied_string(raw_v, |raw| {
+            blind::decode_blind(raw, bytes_b64, max_depth, max_elements)
         })
-    };
+    })();
     unwrap_or_raise(res)
 }
 
@@ -559,25 +690,15 @@ unsafe extern "C" fn rb_decode_blind_json(
 ) -> VALUE {
     let allow_nan = unsafe { ob_test(allow_nan_v) } != 0;
     let fallback = unsafe { ob_test(fallback_v) } != 0;
-    let indent = unsafe { ob_num2i64(indent_v) };
-    let max_depth = unsafe { ob_num2i64(max_depth_v) };
-    let max_elements = unsafe { ob_num2i64(max_elements_v) };
-    let res = if indent < 0 || max_depth < 0 || max_elements < 0 {
-        Err(NativeError::Decode(
-            "omnibuf: invalid blind JSON options".into(),
-        ))
-    } else {
-        require_string(raw_v).and_then(|raw| {
-            blind::decode_blind_json(
-                raw,
-                allow_nan,
-                fallback,
-                indent as usize,
-                max_depth as usize,
-                max_elements as usize,
-            )
+    let res = (|| {
+        let indent = require_usize_decode(indent_v, "omnibuf: invalid blind JSON options")?;
+        let max_depth = require_usize_decode(max_depth_v, "omnibuf: invalid blind JSON options")?;
+        let max_elements =
+            require_usize_decode(max_elements_v, "omnibuf: invalid blind JSON options")?;
+        with_copied_string(raw_v, |raw| {
+            blind::decode_blind_json(raw, allow_nan, fallback, indent, max_depth, max_elements)
         })
-    };
+    })();
     unwrap_or_raise(res)
 }
 

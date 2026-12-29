@@ -89,4 +89,64 @@ class OpaqueTest < Minitest::Test
     decoded = OmniBufConformance::PeerUpdate.unmarshal(out.byteslice(4, out.bytesize - 4))
     assert_equal 99_999, decoded.asn
   end
+
+  def test_concatenated_truncated_submsg_segments_rejected
+    # Spec section 2: split a string field across two WireSubMsg occurrences of field #9.
+    # Segment 1 has tag(field=1, WireString) + len=5 with 0 payload bytes (truncated).
+    # Segment 2 has raw "hello" bytes. Concatenating without per-segment validation would appear valid.
+    seg1 = OmniBuf::Wire.encode_tag(1, OmniBuf::Wire::WIRE_STRING) << OmniBuf::Wire.encode_varint(5)
+    seg2 = "hello".b
+
+    enc = OmniBuf::Encoder.new
+    enc.write_tag(9, OmniBuf::Wire::WIRE_SUB_MSG)
+    enc.write_varint(seg1.bytesize)
+    enc.write_raw(seg1)
+    enc.write_tag(9, OmniBuf::Wire::WIRE_SUB_MSG)
+    enc.write_varint(seg2.bytesize)
+    enc.write_raw(seg2)
+    malformed_wire = enc.finish
+
+    view = OmniBuf::Opaque.new(malformed_wire)
+    assert_raises(OmniBuf::DecodeError) { view.opaque_submessage(9) }
+    assert_raises(OmniBuf::DecodeError) { view.get_submessage(9, OmniBufConformance::Location) }
+
+    # Also verify replacement-staged split truncated segments are rejected.
+    view_rep = OmniBuf::Opaque.new("".b)
+    view_rep.set_raw_field(9, malformed_wire)
+    assert_raises(OmniBuf::DecodeError) { view_rep.opaque_submessage(9) }
+  end
+
+  def test_opaque_array_and_map_share_element_budget_across_segments
+    # Build two WireArray segments for field #7 (each with 3 uint64 elements -> 6 total).
+    arr_enc = OmniBuf::Encoder.new
+    2.times do
+      arr_enc.write_tag(7, OmniBuf::Wire::WIRE_ARRAY)
+      arr_enc.begin_container
+      arr_enc.write_byte(OmniBuf::Wire::WIRE_UINT)
+      arr_enc.write_varint(3)
+      3.times { |i| arr_enc.write_varint(i + 1) }
+      arr_enc.end_container
+    end
+    arr_view = OmniBuf::Opaque.new(arr_enc.finish)
+    assert_equal [1, 2, 3, 1, 2, 3], arr_view.get_array(7, :uint64, max_elements: 6)
+    assert_raises(OmniBuf::DecodeError) { arr_view.get_array(7, :uint64, max_elements: 5) }
+
+    # Build two WireMap segments for field #12 (each with 3 entries -> 6 total).
+    map_enc = OmniBuf::Encoder.new
+    2.times do |seg|
+      map_enc.write_tag(12, OmniBuf::Wire::WIRE_MAP)
+      map_enc.begin_container
+      map_enc.write_byte(OmniBuf::Wire::WIRE_STRING)
+      map_enc.write_byte(OmniBuf::Wire::WIRE_UINT)
+      map_enc.write_varint(3)
+      3.times do |i|
+        map_enc.write_raw_string_payload("k#{seg}_#{i}")
+        map_enc.write_varint(i)
+      end
+      map_enc.end_container
+    end
+    map_view = OmniBuf::Opaque.new(map_enc.finish)
+    assert_equal 6, map_view.get_map(12, :string, :uint64, max_elements: 6).size
+    assert_raises(OmniBuf::DecodeError) { map_view.get_map(12, :string, :uint64, max_elements: 5) }
+  end
 end

@@ -9,8 +9,9 @@ use omnibuf_core::wire::{
 
 use crate::NativeError;
 use crate::ruby_ffi::{
-    ID, VALUE, intern_str, ob_array_p, ob_gc_register_mark_object, ob_hash_aref, ob_id2sym,
-    ob_nil_p, ob_num2i64, ob_string_p, ob_symbol_p, ob_test, rarray_slice, rstring_bytes,
+    ID, VALUE, fast_try_num2i64, gc_guard, intern_str, ob_array_p, ob_gc_register_mark_object,
+    ob_hash_lookup, ob_hash_p, ob_id2sym, ob_nil_p, ob_string_p, ob_symbol_p, ob_test,
+    rarray_slice, rstring_bytes,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -210,12 +211,14 @@ pub fn reserve_schema(klass: VALUE) -> usize {
 }
 
 fn hash_get_str(h: VALUE, key_sym: VALUE) -> Option<String> {
-    let v = unsafe { ob_hash_aref(h, key_sym) };
+    let v = unsafe { ob_hash_lookup(h, key_sym) };
     if unsafe { ob_string_p(v) } == 0 {
         return None;
     }
     let bytes = unsafe { rstring_bytes(v) };
-    std::str::from_utf8(bytes).ok().map(ToOwned::to_owned)
+    let res = std::str::from_utf8(bytes).ok().map(ToOwned::to_owned);
+    gc_guard(v);
+    res
 }
 
 fn parse_elem_kind(
@@ -261,16 +264,26 @@ pub fn define_schema_fields(schema_id: usize, fields_ary: VALUE) -> Result<(), N
         return Err(NativeError::Encode("omnibuf: invalid schema_id".into()));
     }
 
-    let rows = unsafe { rarray_slice(fields_ary) };
+    let rows: Vec<VALUE> = unsafe { rarray_slice(fields_ary) }.to_vec();
+    gc_guard(fields_ary);
     let mut fields = Vec::with_capacity(rows.len());
     let mut fast_lookup = [u16::MAX; 64];
     let mut overflow_lookup = HashMap::new();
     let mut has_oneofs = false;
     let mut oneof_groups: HashMap<VALUE, Vec<usize>> = HashMap::new();
 
-    for &row in rows {
-        let num_val = unsafe { ob_hash_aref(row, k_number) };
-        let num_raw = unsafe { ob_num2i64(num_val) };
+    for &row in &rows {
+        if unsafe { ob_hash_p(row) } == 0 {
+            return Err(NativeError::Encode(
+                "omnibuf: field spec entry must be a Hash".into(),
+            ));
+        }
+        let num_val = unsafe { ob_hash_lookup(row, k_number) };
+        let Some(num_raw) = fast_try_num2i64(num_val) else {
+            return Err(NativeError::Encode(
+                "omnibuf: field number must be an Integer".into(),
+            ));
+        };
         if num_raw <= 0 || num_raw > MAX_FIELD_NUMBER as i64 {
             return Err(NativeError::Encode(
                 "omnibuf: field number out of valid range".into(),
@@ -286,17 +299,21 @@ pub fn define_schema_fields(schema_id: usize, fields_ary: VALUE) -> Result<(), N
         let kind_str = hash_get_str(row, k_kind)
             .ok_or_else(|| NativeError::Encode("omnibuf: field spec missing 'kind'".into()))?;
 
-        let omit_empty = unsafe { ob_test(ob_hash_aref(row, k_omit)) } != 0;
+        let omit_empty = unsafe { ob_test(ob_hash_lookup(row, k_omit)) } != 0;
 
-        let sub_val = unsafe { ob_hash_aref(row, k_sub) };
+        let sub_val = unsafe { ob_hash_lookup(row, k_sub) };
         let sub_id = if unsafe { ob_nil_p(sub_val) } == 0 {
-            let v = unsafe { ob_num2i64(sub_val) };
-            if v >= 0 { Some(v as usize) } else { None }
+            let Some(v) = fast_try_num2i64(sub_val) else {
+                return Err(NativeError::Encode(
+                    "omnibuf: sub_schema_id must be an Integer".into(),
+                ));
+            };
+            usize::try_from(v).ok()
         } else {
             None
         };
 
-        let oneof_val = unsafe { ob_hash_aref(row, k_oneof) };
+        let oneof_val = unsafe { ob_hash_lookup(row, k_oneof) };
         let oneof_sym = if unsafe { ob_symbol_p(oneof_val) } != 0 {
             has_oneofs = true;
             Some(oneof_val)

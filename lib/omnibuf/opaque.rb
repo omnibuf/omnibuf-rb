@@ -262,7 +262,10 @@ module OmniBuf
         return Opaque.new(rep, ranges[0][0], ranges[0][1]) if ranges.length == 1
 
         merged = String.new(encoding: Encoding::BINARY)
-        ranges.each { |s, e| merged << rep.byteslice(s, e - s) }
+        ranges.each do |s, e|
+          Wire.validate_message(rep, s, e)
+          merged << rep.byteslice(s, e - s)
+        end
         return Opaque.new(merged)
       end
 
@@ -279,7 +282,10 @@ module OmniBuf
       return Opaque.new(@buf, ranges[0][0], ranges[0][1]) if ranges.length == 1
 
       merged = String.new(encoding: Encoding::BINARY)
-      ranges.each { |s, e| merged << @buf.byteslice(s, e - s) }
+      ranges.each do |s, e|
+        Wire.validate_message(@buf, s, e)
+        merged << @buf.byteslice(s, e - s)
+      end
       Opaque.new(merged)
     end
     alias _opaque_submessage_ruby opaque_submessage
@@ -314,13 +320,10 @@ module OmniBuf
       elem_wt = Message::Kind.to_wire_type(elem_kind)
       src_buf, ranges = locate_all_raw_effective(field_num, Wire::WIRE_ARRAY)
       out = []
+      budget = ElementBudget.new(max_elements)
       ranges.each do |s, e|
-        dec = Decoder.new(src_buf, s, e, max_elements: max_elements)
+        dec = Decoder.new(src_buf, s, e, max_elements: max_elements, budget: budget)
         arr_dec, _et, count = dec.read_array_header(elem_wt)
-        if out.length + count > max_elements
-          raise DecodeError, "omnibuf: WireArray count exceeds max_elements #{max_elements}"
-        end
-
         count.times do
           out << Message::Codec.read_collection_item(arr_dec, elem_kind, message_class)
         end
@@ -334,8 +337,9 @@ module OmniBuf
       val_wt = Message::Kind.to_wire_type(val_kind)
       src_buf, ranges = locate_all_raw_effective(field_num, Wire::WIRE_MAP)
       out = {}
+      budget = ElementBudget.new(max_elements)
       ranges.each do |s, e|
-        dec = Decoder.new(src_buf, s, e, max_elements: max_elements)
+        dec = Decoder.new(src_buf, s, e, max_elements: max_elements, budget: budget)
         map_dec, _kt, _vt, count = dec.read_map_header(key_wt, val_wt)
         count.times do
           k = Message::Codec.read_map_key(map_dec, key_kind)

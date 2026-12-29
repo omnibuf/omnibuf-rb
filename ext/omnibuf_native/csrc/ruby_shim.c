@@ -13,13 +13,6 @@ int ob_array_p(VALUE v) { return RB_TYPE_P(v, T_ARRAY) ? 1 : 0; }
 int ob_hash_p(VALUE v) { return RB_TYPE_P(v, T_HASH) ? 1 : 0; }
 int ob_symbol_p(VALUE v) { return RB_SYMBOL_P(v) ? 1 : 0; }
 
-int64_t ob_num2i64(VALUE v) {
-    if (RB_FIXNUM_P(v)) {
-        return (int64_t)FIX2LONG(v);
-    }
-    return (int64_t)rb_num2ll(v);
-}
-
 int ob_try_num2u64(VALUE v, uint64_t *out) {
     if (RB_FIXNUM_P(v)) {
         long x = FIX2LONG(v);
@@ -27,10 +20,18 @@ int ob_try_num2u64(VALUE v, uint64_t *out) {
         *out = (uint64_t)x;
         return 1;
     }
-    if (!RB_INTEGER_TYPE_P(v)) return 0;
-    if (rb_funcall(v, rb_intern("<"), 1, INT2FIX(0)) == Qtrue) return 0;
-    *out = (uint64_t)rb_num2ull(v);
-    return 1;
+    if (!RB_TYPE_P(v, T_BIGNUM)) return 0;
+    uint64_t mag = 0;
+    int sign = rb_integer_pack(v, &mag, 1, sizeof(uint64_t), 0, INTEGER_PACK_NATIVE_BYTE_ORDER);
+    if (sign == 0) {
+        *out = 0;
+        return 1;
+    }
+    if (sign == 1) {
+        *out = mag;
+        return 1;
+    }
+    return 0;
 }
 
 int ob_try_num2i64(VALUE v, int64_t *out) {
@@ -38,9 +39,29 @@ int ob_try_num2i64(VALUE v, int64_t *out) {
         *out = (int64_t)FIX2LONG(v);
         return 1;
     }
-    if (!RB_INTEGER_TYPE_P(v)) return 0;
-    *out = (int64_t)rb_num2ll(v);
-    return 1;
+    if (!RB_TYPE_P(v, T_BIGNUM)) return 0;
+    uint64_t mag = 0;
+    int sign = rb_integer_pack(v, &mag, 1, sizeof(uint64_t), 0, INTEGER_PACK_NATIVE_BYTE_ORDER);
+    if (sign == 0) {
+        *out = 0;
+        return 1;
+    }
+    if (sign == 1) {
+        if (mag > (uint64_t)INT64_MAX) return 0;
+        *out = (int64_t)mag;
+        return 1;
+    }
+    if (sign == -1) {
+        uint64_t min_mag = (uint64_t)INT64_MAX + 1ULL;
+        if (mag > min_mag) return 0;
+        if (mag == min_mag) {
+            *out = INT64_MIN;
+        } else {
+            *out = -(int64_t)mag;
+        }
+        return 1;
+    }
+    return 0;
 }
 
 VALUE ob_i64_to_num(int64_t v) {
@@ -57,11 +78,42 @@ VALUE ob_u64_to_num(uint64_t v) {
     return rb_ull2inum(v);
 }
 
-double ob_num2dbl(VALUE v) {
+typedef struct {
+    VALUE v;
+    double out;
+} ob_num2dbl_arg;
+
+static VALUE ob_num2dbl_protected(VALUE arg) {
+    ob_num2dbl_arg *a = (ob_num2dbl_arg *)arg;
+    a->out = rb_num2dbl(a->v);
+    return Qnil;
+}
+
+int ob_try_num2dbl(VALUE v, double *out) {
     if (RB_FLOAT_TYPE_P(v)) {
-        return RFLOAT_VALUE(v);
+        *out = RFLOAT_VALUE(v);
+        return 1;
     }
-    return rb_num2dbl(v);
+    if (RB_FIXNUM_P(v)) {
+        *out = (double)FIX2LONG(v);
+        return 1;
+    }
+    if (RB_TYPE_P(v, T_BIGNUM)) {
+        *out = rb_big2dbl(v);
+        return 1;
+    }
+    if (rb_obj_is_kind_of(v, rb_cNumeric) != Qtrue) {
+        return 0;
+    }
+    ob_num2dbl_arg arg = { v, 0.0 };
+    int state = 0;
+    rb_protect(ob_num2dbl_protected, (VALUE)&arg, &state);
+    if (state != 0) {
+        rb_set_errinfo(Qnil);
+        return 0;
+    }
+    *out = arg.out;
+    return 1;
 }
 
 VALUE ob_dbl2num(double v) {
@@ -159,8 +211,8 @@ VALUE ob_hash_new_capa(size_t capa) {
     return rb_hash_new_capa((long)capa);
 }
 
-VALUE ob_hash_aref(VALUE h, VALUE k) {
-    return rb_hash_aref(h, k);
+VALUE ob_hash_lookup(VALUE h, VALUE k) {
+    return rb_hash_lookup(h, k);
 }
 
 VALUE ob_hash_aset(VALUE h, VALUE k, VALUE v) {
@@ -195,6 +247,10 @@ VALUE ob_obj_class(VALUE obj) {
     return rb_obj_class(obj);
 }
 
+int ob_obj_is_kind_of(VALUE obj, VALUE klass) {
+    return rb_obj_is_kind_of(obj, klass) == Qtrue ? 1 : 0;
+}
+
 ID ob_intern(const char *name) {
     return rb_intern(name);
 }
@@ -205,10 +261,6 @@ VALUE ob_id2sym(ID id) {
 
 void ob_gc_register_mark_object(VALUE obj) {
     rb_gc_register_mark_object(obj);
-}
-
-void ob_gc_guard(VALUE v) {
-    RB_GC_GUARD(v);
 }
 
 VALUE ob_define_module(const char *name) {

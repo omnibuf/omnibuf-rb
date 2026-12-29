@@ -5,9 +5,10 @@ use omnibuf_core::wire::{MAX_FIELD_NUMBER, MAX_NESTING_DEPTH, WIRE_SUB_MSG, enco
 
 use crate::NativeError;
 use crate::ruby_ffi::{
-    ST_CONTINUE, VALUE, fast_try_num2i64, fast_try_num2u64, is_nil, is_truthy, make_bin_str,
-    ob_hash_aref, ob_hash_foreach, ob_hash_p, ob_hash_size, ob_ivar_get, ob_num2dbl,
-    ob_rarray_info, ob_read_ivars, ob_rstring_bytes_info, ob_rstring_info,
+    ST_CONTINUE, VALUE, fast_try_num2dbl, fast_try_num2i64, fast_try_num2u64, gc_guard, is_nil,
+    is_truthy, make_bin_str, ob_hash_foreach, ob_hash_lookup, ob_hash_p, ob_hash_size, ob_ivar_get,
+    ob_obj_class, ob_obj_is_kind_of, ob_rarray_info, ob_read_ivars, ob_rstring_bytes_info,
+    ob_rstring_info,
 };
 use crate::schema::{ElemKind, FieldDef, FieldKind, ScalarKind, SchemaDef, with_schemas};
 use crate::simd::is_ascii_simd;
@@ -17,6 +18,34 @@ const MAX_RETAINED_BUF_LEN: usize = 262_144;
 
 thread_local! {
     static ENCODE_BUF: RefCell<Vec<u8>> = RefCell::new(vec![0u8; INITIAL_BUF_LEN]);
+}
+
+struct EncodeBufGuard<'a> {
+    buf: &'a mut Vec<u8>,
+}
+
+impl Drop for EncodeBufGuard<'_> {
+    fn drop(&mut self) {
+        if self.buf.len() > MAX_RETAINED_BUF_LEN {
+            self.buf.resize(INITIAL_BUF_LEN, 0);
+            self.buf.shrink_to(INITIAL_BUF_LEN);
+        }
+    }
+}
+
+#[inline(always)]
+fn with_encode_buf<R>(
+    f: impl FnOnce(&mut Vec<u8>) -> Result<R, NativeError>,
+) -> Result<R, NativeError> {
+    ENCODE_BUF.with(|cell| {
+        if let Ok(mut storage) = cell.try_borrow_mut() {
+            let guard = EncodeBufGuard { buf: &mut storage };
+            f(guard.buf)
+        } else {
+            let mut fallback = vec![0u8; INITIAL_BUF_LEN];
+            f(&mut fallback)
+        }
+    })
 }
 
 /// Backward-writing byte buffer that emits container length prefixes directly
@@ -156,7 +185,11 @@ impl<'a> RevBuf<'a> {
 }
 
 #[inline(always)]
-fn check_string_utf8(v: VALUE) -> Result<&'static [u8], NativeError> {
+fn write_string_checked_rev(
+    out: &mut RevBuf<'_>,
+    v: VALUE,
+    omit_empty: bool,
+) -> Result<bool, NativeError> {
     let mut ptr: *const u8 = std::ptr::null();
     let mut len: usize = 0;
     let mut utf8_ok: c_int = 0;
@@ -164,17 +197,48 @@ fn check_string_utf8(v: VALUE) -> Result<&'static [u8], NativeError> {
         return Err(NativeError::Encode("omnibuf: expected String".into()));
     }
     if len == 0 {
-        return Ok(&[]);
+        if omit_empty {
+            return Ok(false);
+        }
+        out.write_varint(0);
+        return Ok(true);
     }
     let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
     if utf8_ok == 0 && !is_ascii_simd(bytes) && std::str::from_utf8(bytes).is_err() {
         return Err(NativeError::Encode("omnibuf: invalid UTF-8 string".into()));
     }
-    Ok(bytes)
+    out.write_bytes(bytes);
+    out.write_varint(len as u64);
+    gc_guard(v);
+    Ok(true)
 }
 
 #[inline(always)]
-fn read_bytes_val(v: VALUE) -> Result<&'static [u8], NativeError> {
+fn append_string_utf8_checked(dst: &mut Vec<u8>, v: VALUE) -> Result<(usize, usize), NativeError> {
+    let mut ptr: *const u8 = std::ptr::null();
+    let mut len: usize = 0;
+    let mut utf8_ok: c_int = 0;
+    if unsafe { ob_rstring_info(v, &raw mut ptr, &raw mut len, &raw mut utf8_ok) } == 0 {
+        return Err(NativeError::Encode("omnibuf: expected String".into()));
+    }
+    let start = dst.len();
+    if len > 0 {
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+        if utf8_ok == 0 && !is_ascii_simd(bytes) && std::str::from_utf8(bytes).is_err() {
+            return Err(NativeError::Encode("omnibuf: invalid UTF-8 string".into()));
+        }
+        dst.extend_from_slice(bytes);
+    }
+    gc_guard(v);
+    Ok((start, dst.len()))
+}
+
+#[inline(always)]
+fn write_bytes_checked_rev(
+    out: &mut RevBuf<'_>,
+    v: VALUE,
+    omit_empty: bool,
+) -> Result<bool, NativeError> {
     let mut ptr: *const u8 = std::ptr::null();
     let mut len: usize = 0;
     if unsafe { ob_rstring_bytes_info(v, &raw mut ptr, &raw mut len) } == 0 {
@@ -183,10 +247,17 @@ fn read_bytes_val(v: VALUE) -> Result<&'static [u8], NativeError> {
         ));
     }
     if len == 0 {
-        Ok(&[])
-    } else {
-        Ok(unsafe { std::slice::from_raw_parts(ptr, len) })
+        if omit_empty {
+            return Ok(false);
+        }
+        out.write_varint(0);
+        return Ok(true);
     }
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+    out.write_bytes(bytes);
+    out.write_varint(len as u64);
+    gc_guard(v);
+    Ok(true)
 }
 
 #[inline(always)]
@@ -200,6 +271,12 @@ fn read_u64_checked(v: VALUE) -> Result<u64, NativeError> {
 fn read_i64_checked(v: VALUE) -> Result<i64, NativeError> {
     fast_try_num2i64(v)
         .ok_or_else(|| NativeError::Encode("omnibuf: expected Integer in int64 range".into()))
+}
+
+#[inline(always)]
+fn read_f64_checked(v: VALUE) -> Result<f64, NativeError> {
+    fast_try_num2dbl(v)
+        .ok_or_else(|| NativeError::Encode("omnibuf: expected Numeric for float field".into()))
 }
 
 #[inline(always)]
@@ -250,22 +327,18 @@ fn write_scalar_payload_rev(
             out.write_u64_le(n as u64);
         }
         ScalarKind::Float32 => {
-            let f = unsafe { ob_num2dbl(v) } as f32;
+            let f = read_f64_checked(v)? as f32;
             out.write_u32_le(f.to_bits());
         }
         ScalarKind::Float64 => {
-            let f = unsafe { ob_num2dbl(v) };
+            let f = read_f64_checked(v)?;
             out.write_u64_le(f.to_bits());
         }
         ScalarKind::String => {
-            let bytes = check_string_utf8(v)?;
-            out.write_bytes(bytes);
-            out.write_varint(bytes.len() as u64);
+            write_string_checked_rev(out, v, false)?;
         }
         ScalarKind::Bytes => {
-            let bytes = read_bytes_val(v)?;
-            out.write_bytes(bytes);
-            out.write_varint(bytes.len() as u64);
+            write_bytes_checked_rev(out, v, false)?;
         }
     }
     Ok(())
@@ -390,34 +463,28 @@ fn write_scalar_field_rev(
             out.write_u64_le(n as u64);
         }
         ScalarKind::Float32 => {
-            let bits = (unsafe { ob_num2dbl(val) } as f32).to_bits();
+            let bits = (read_f64_checked(val)? as f32).to_bits();
             if omit && bits == 0 {
                 return Ok(());
             }
             out.write_u32_le(bits);
         }
         ScalarKind::Float64 => {
-            let bits = (unsafe { ob_num2dbl(val) }).to_bits();
+            let bits = read_f64_checked(val)?.to_bits();
             if omit && bits == 0 {
                 return Ok(());
             }
             out.write_u64_le(bits);
         }
         ScalarKind::String => {
-            let bytes = check_string_utf8(val)?;
-            if omit && bytes.is_empty() {
+            if !write_string_checked_rev(out, val, omit)? {
                 return Ok(());
             }
-            out.write_bytes(bytes);
-            out.write_varint(bytes.len() as u64);
         }
         ScalarKind::Bytes => {
-            let bytes = read_bytes_val(val)?;
-            if omit && bytes.is_empty() {
+            if !write_bytes_checked_rev(out, val, omit)? {
                 return Ok(());
             }
-            out.write_bytes(bytes);
-            out.write_varint(bytes.len() as u64);
         }
     }
     out.write_bytes(&f.tag_bytes[..f.tag_len as usize]);
@@ -462,14 +529,23 @@ fn write_field_rev(
                     "omnibuf: container nesting depth exceeded".into(),
                 ));
             }
-            let items = if len == 0 {
-                &[]
-            } else {
-                unsafe { std::slice::from_raw_parts(ptr, len) }
-            };
             let start = out.written();
-            for &item in items.iter().rev() {
-                write_elem_rev(out, schemas, elem_kind, item, deterministic, depth + 1)?;
+            if len <= 32 {
+                let mut stack_items = [0usize; 32];
+                if len > 0 {
+                    let src = unsafe { std::slice::from_raw_parts(ptr, len) };
+                    stack_items[..len].copy_from_slice(src);
+                }
+                gc_guard(val);
+                for &item in stack_items[..len].iter().rev() {
+                    write_elem_rev(out, schemas, elem_kind, item, deterministic, depth + 1)?;
+                }
+            } else {
+                let items: Vec<VALUE> = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
+                gc_guard(val);
+                for &item in items.iter().rev() {
+                    write_elem_rev(out, schemas, elem_kind, item, deterministic, depth + 1)?;
+                }
             }
             out.write_varint(len as u64);
             out.write_u8(elem_kind.wire_type());
@@ -506,13 +582,18 @@ fn write_field_rev(
             if deterministic && ctx.pairs.len() > 1 {
                 match key {
                     ScalarKind::String => {
-                        let mut keyed: Vec<(&[u8], VALUE)> = Vec::with_capacity(ctx.pairs.len());
+                        let mut key_arena: Vec<u8> = Vec::with_capacity(ctx.pairs.len() * 16);
+                        let mut keyed: Vec<(usize, usize, VALUE)> =
+                            Vec::with_capacity(ctx.pairs.len());
                         for (k, v) in ctx.pairs {
-                            keyed.push((check_string_utf8(k)?, v));
+                            let (ks, ke) = append_string_utf8_checked(&mut key_arena, k)?;
+                            keyed.push((ks, ke, v));
                         }
-                        keyed.sort_unstable_by(|a, b| a.0.cmp(b.0));
-                        for (k_bytes, v) in keyed.into_iter().rev() {
+                        keyed
+                            .sort_unstable_by(|a, b| key_arena[a.0..a.1].cmp(&key_arena[b.0..b.1]));
+                        for (ks, ke, v) in keyed.into_iter().rev() {
                             write_elem_rev(out, schemas, val_kind, v, deterministic, depth + 1)?;
+                            let k_bytes = &key_arena[ks..ke];
                             out.write_bytes(k_bytes);
                             out.write_varint(k_bytes.len() as u64);
                         }
@@ -593,6 +674,13 @@ fn encode_object_rev(
     let schema = schemas
         .get(schema_id)
         .ok_or_else(|| NativeError::Encode("omnibuf: invalid schema_id".into()))?;
+    if unsafe { ob_obj_class(obj) } != schema.klass
+        && unsafe { ob_obj_is_kind_of(obj, schema.klass) } == 0
+    {
+        return Err(NativeError::Encode(
+            "omnibuf: unexpected submessage class".into(),
+        ));
+    }
 
     let oneof_cases = if schema.has_oneofs {
         let h = unsafe { ob_ivar_get(obj, schema.oneof_cases_ivar) };
@@ -622,6 +710,7 @@ fn encode_object_rev(
                 depth,
             )?;
         }
+        gc_guard(obj);
         return Ok(());
     }
 
@@ -630,7 +719,7 @@ fn encode_object_rev(
             let Some(h) = oneof_cases else {
                 continue;
             };
-            let active = unsafe { ob_hash_aref(h, group_sym) };
+            let active = unsafe { ob_hash_lookup(h, group_sym) };
             if active != f.attr_sym {
                 continue;
             }
@@ -639,6 +728,7 @@ fn encode_object_rev(
         write_field_rev(out, schemas, f, val, deterministic, depth)?;
     }
 
+    gc_guard(obj);
     Ok(())
 }
 
@@ -647,17 +737,13 @@ pub fn encode_with_schema(
     obj: VALUE,
     deterministic: bool,
 ) -> Result<VALUE, NativeError> {
-    ENCODE_BUF.with(|cell| {
-        let mut storage = cell.borrow_mut();
-        let mut out = RevBuf::new(&mut storage);
+    with_encode_buf(|storage| {
+        let mut out = RevBuf::new(storage);
         with_schemas(|schemas| {
             encode_object_rev(&mut out, schemas, schema_id, obj, deterministic, 0)
         })?;
         let str_val = make_bin_str(out.as_slice());
-        if storage.len() > MAX_RETAINED_BUF_LEN {
-            storage.resize(INITIAL_BUF_LEN, 0);
-            storage.shrink_to(INITIAL_BUF_LEN);
-        }
+        gc_guard(obj);
         Ok(str_val)
     })
 }
@@ -674,9 +760,8 @@ pub fn encode_submsg_field(
             "omnibuf: field number out of valid range".into(),
         ));
     }
-    ENCODE_BUF.with(|cell| {
-        let mut storage = cell.borrow_mut();
-        let mut out = RevBuf::new(&mut storage);
+    with_encode_buf(|storage| {
+        let mut out = RevBuf::new(storage);
         let start = out.written();
         with_schemas(|schemas| {
             encode_object_rev(&mut out, schemas, schema_id, obj, deterministic, 1)
@@ -686,10 +771,7 @@ pub fn encode_submsg_field(
         let tag = ((field_num as u64) << 4) | u64::from(WIRE_SUB_MSG);
         out.write_varint(tag);
         let str_val = make_bin_str(out.as_slice());
-        if storage.len() > MAX_RETAINED_BUF_LEN {
-            storage.resize(INITIAL_BUF_LEN, 0);
-            storage.shrink_to(INITIAL_BUF_LEN);
-        }
+        gc_guard(obj);
         Ok(str_val)
     })
 }

@@ -97,6 +97,21 @@ pub fn fast_try_num2i64(v: VALUE) -> Option<i64> {
     }
 }
 
+#[inline(always)]
+pub fn fast_try_num2dbl(v: VALUE) -> Option<f64> {
+    let mut out: f64 = 0.0;
+    if unsafe { ob_try_num2dbl(v, &raw mut out) } != 0 {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+#[inline(always)]
+pub fn gc_guard(v: VALUE) {
+    std::hint::black_box(v);
+}
+
 pub type HashIterFn = unsafe extern "C" fn(key: VALUE, val: VALUE, arg: VALUE) -> c_int;
 
 pub const ST_CONTINUE: c_int = 0;
@@ -115,12 +130,11 @@ unsafe extern "C" {
     pub fn ob_hash_p(v: VALUE) -> c_int;
     pub fn ob_symbol_p(v: VALUE) -> c_int;
 
-    pub fn ob_num2i64(v: VALUE) -> i64;
     pub fn ob_try_num2u64(v: VALUE, out: *mut u64) -> c_int;
     pub fn ob_try_num2i64(v: VALUE, out: *mut i64) -> c_int;
     pub fn ob_i64_to_num(v: i64) -> VALUE;
     pub fn ob_u64_to_num(v: u64) -> VALUE;
-    pub fn ob_num2dbl(v: VALUE) -> f64;
+    pub fn ob_try_num2dbl(v: VALUE, out: *mut f64) -> c_int;
     pub fn ob_dbl2num(v: f64) -> VALUE;
 
     pub fn ob_rstring_ptr(v: VALUE) -> *const u8;
@@ -145,7 +159,7 @@ unsafe extern "C" {
 
     pub fn ob_hash_size(h: VALUE) -> usize;
     pub fn ob_hash_new_capa(capa: usize) -> VALUE;
-    pub fn ob_hash_aref(h: VALUE, k: VALUE) -> VALUE;
+    pub fn ob_hash_lookup(h: VALUE, k: VALUE) -> VALUE;
     pub fn ob_hash_aset(h: VALUE, k: VALUE, v: VALUE) -> VALUE;
     pub fn ob_hash_foreach(h: VALUE, func: HashIterFn, arg: VALUE);
 
@@ -154,12 +168,12 @@ unsafe extern "C" {
     pub fn ob_ivar_set(obj: VALUE, id: ID, val: VALUE) -> VALUE;
     pub fn ob_read_ivars(obj: VALUE, ids: *const ID, out: *mut VALUE, count: usize);
     pub fn ob_obj_class(obj: VALUE) -> VALUE;
+    pub fn ob_obj_is_kind_of(obj: VALUE, klass: VALUE) -> c_int;
 
     pub fn ob_intern(name: *const c_char) -> ID;
     pub fn ob_id2sym(id: ID) -> VALUE;
 
     pub fn ob_gc_register_mark_object(obj: VALUE);
-    pub fn ob_gc_guard(v: VALUE);
 
     pub fn ob_define_module(name: *const c_char) -> VALUE;
     pub fn ob_define_module_under(outer: VALUE, name: *const c_char) -> VALUE;
