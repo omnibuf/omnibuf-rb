@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 module OmniBuf
-  # Single-pass forward OmniBuf v1 DRAFT-1 wire encoder with 2-byte container length backpatching.
+  # Single-pass forward OmniBuf v1 wire encoder with 2-byte container length backpatching.
   class Encoder
     attr_reader :buf
 

@@ -33,8 +33,8 @@ Gem::Specification.new do |spec|
   spec.authors = ["Kevin McDonald"]
   spec.email = ["kevin@kmcd.dev"]
 
-  spec.summary = "OmniBuf v1 DRAFT-1 wire format for Ruby with optional Rust native acceleration"
-  spec.description = "Self-describing, header-hoppable binary serialization implementing the OmniBuf v1 DRAFT-1 " \
+  spec.summary = "OmniBuf v1 wire format for Ruby with optional Rust native acceleration"
+  spec.description = "Self-describing, header-hoppable binary serialization implementing the OmniBuf v1 " \
                      "wire specification with declarative message DSL, lazy Opaque splicing, blind JSON inspection, " \
                      "google-protobuf interop, and an optional Rust native C-API extension."
   spec.homepage = "https://omnibuf.com/rb"

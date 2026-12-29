@@ -19,7 +19,7 @@ Tools are pinned in `mise.toml` (`ruby = "3.4.4"`, `rust = "1.101.0"`, `buf = "1
 
 ## Architecture
 
-- `lib/omnibuf/wire.rb`: OmniBuf v1 DRAFT-1 TZCNT Prefix-Varint primitives, ZigZag32/ZigZag64, little-endian fixed/float helpers, strict UTF-8 validation, shortest round-trip `float32`, O(1) skipping, recursive validation, and non-mutating `splice_fields`.
+- `lib/omnibuf/wire.rb`: OmniBuf v1 TZCNT Prefix-Varint primitives, ZigZag32/ZigZag64, little-endian fixed/float helpers, strict UTF-8 validation, shortest round-trip `float32`, O(1) skipping, recursive validation, and non-mutating `splice_fields`.
 - `lib/omnibuf/schema_meta.rb`: `Field #0` (`omnibuf.v1.SchemaMeta`) encoding, decoding, and recursive merging.
 - `lib/omnibuf/encoder.rb` & `lib/omnibuf/decoder.rb`: Single-pass `Encoding::BINARY` writer with 2-byte length backpatching and depth/element-bounded cursor reader (`MAX_NESTING_DEPTH = 32`, `DecodeOptions`, `ElementBudget`).
 - `lib/omnibuf/blind.rb`: Schema-less `decode_blind` and deterministic `decode_blind_json` with trailing `Field #0` resolution, container shape unification, UTF-8 byte-order JSON key sorting, and `[1e-6, 1e21)` decimal float formatting.
