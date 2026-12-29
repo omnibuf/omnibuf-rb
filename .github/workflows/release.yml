@@ -52,9 +52,8 @@ jobs:
   build-gems:
     name: Build Gem (${{ matrix.platform }})
     needs: verify
+    timeout-minutes: 35
     runs-on: ${{ matrix.runner }}
-    env:
-      MISE_DISABLE_TOOLS: ruby,buf,just,protobuf
     strategy:
       fail-fast: false
       matrix:
@@ -73,11 +72,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Install Rust via mise
+      - name: Setup Rust toolchain
         if: matrix.platform != 'ruby'
-        uses: jdx/mise-action@v5
-        with:
-          install_args: rust
+        uses: dtolnay/rust-toolchain@stable
 
       - name: Build native extension for Ruby 3.3
         if: matrix.platform != 'ruby'
@@ -92,7 +89,11 @@ jobs:
           set -euo pipefail
           RUBY_BIN="$(command -v ruby)"
           DLEXT="$("$RUBY_BIN" -rrbconfig -e 'print RbConfig::CONFIG["DLEXT"]')"
-          (cd ext/omnibuf_native && RUBY="$RUBY_BIN" cargo build --release)
+          for attempt in 1 2 3; do
+            if (cd ext/omnibuf_native && RUBY="$RUBY_BIN" cargo build --release); then break; fi
+            if [ "$attempt" -eq 3 ]; then exit 1; fi
+            sleep $((attempt * 10))
+          done
           mkdir -p lib/omnibuf/3.3
           if [[ -f ext/omnibuf_native/target/release/libomnibuf_native.dylib ]]; then
             cp ext/omnibuf_native/target/release/libomnibuf_native.dylib "lib/omnibuf/3.3/omnibuf_native.${DLEXT}"
@@ -113,7 +114,11 @@ jobs:
           set -euo pipefail
           RUBY_BIN="$(command -v ruby)"
           DLEXT="$("$RUBY_BIN" -rrbconfig -e 'print RbConfig::CONFIG["DLEXT"]')"
-          (cd ext/omnibuf_native && cargo clean -p omnibuf_native && RUBY="$RUBY_BIN" cargo build --release)
+          for attempt in 1 2 3; do
+            if (cd ext/omnibuf_native && cargo clean -p omnibuf_native && RUBY="$RUBY_BIN" cargo build --release); then break; fi
+            if [ "$attempt" -eq 3 ]; then exit 1; fi
+            sleep $((attempt * 10))
+          done
           mkdir -p lib/omnibuf/3.4
           if [[ -f ext/omnibuf_native/target/release/libomnibuf_native.dylib ]]; then
             cp ext/omnibuf_native/target/release/libomnibuf_native.dylib "lib/omnibuf/3.4/omnibuf_native.${DLEXT}"
