@@ -162,8 +162,17 @@ class NativeTest < Minitest::Test
 
       view.splice_field(11, :uint64, 42)
       spliced = view.marshal
-      GC.compact if GC.respond_to?(:compact)
+      if GC.respond_to?(:verify_compaction_references)
+        GC.verify_compaction_references(expand_heap: true, toward: :empty)
+      elsif GC.respond_to?(:compact)
+        GC.compact
+      end
       assert_equal 42, OmniBufConformance::PeerUpdate.unmarshal(spliced).sequence
+      # Cached class handles (DecodeError, EncodeError, Opaque) must remain pinned after compaction
+      assert_raises(OmniBuf::DecodeError) { OmniBufConformance::PeerUpdate.unmarshal("\xFF".b) }
+      assert_raises(OmniBuf::EncodeError) { OmniBufConformance::PeerUpdate.new(sequence: 1 << 80).to_omnibuf }
+      post_view = OmniBuf::Opaque.new(spliced)
+      assert_equal "Frankfurt", post_view.opaque_submessage(9).get_string(3)
     ensure
       GC.stress = prev_stress
     end

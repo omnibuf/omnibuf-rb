@@ -14,9 +14,9 @@ use omnibuf_core::wire::MAX_NESTING_DEPTH;
 use ruby_ffi::{
     ID, RB_PASS_KEYWORDS, VALUE, fast_try_num2i64, gc_guard, intern_cstr, ob_const_get,
     ob_define_method, ob_define_module, ob_define_module_under, ob_define_singleton_method,
-    ob_funcallv, ob_funcallv_kw, ob_hash_lookup, ob_hash_p, ob_ivar_get, ob_keyword_given_p,
-    ob_nil_p, ob_obj_class, ob_qnil, ob_raise, ob_string_p, ob_test, ob_try_num2u64, ob_u64_to_num,
-    rstring_bytes,
+    ob_funcallv, ob_funcallv_kw, ob_gc_register_mark_object, ob_hash_lookup, ob_hash_p,
+    ob_ivar_get, ob_keyword_given_p, ob_nil_p, ob_obj_class, ob_qnil, ob_raise, ob_string_p,
+    ob_test, ob_try_num2u64, ob_u64_to_num, rstring_bytes,
 };
 
 const DEFAULT_MAX_ELEMENTS: usize = 1_048_576;
@@ -708,6 +708,7 @@ unsafe extern "C" fn rb_install_fast_paths(_self: VALUE) -> VALUE {
         let m_msg = ob_const_get(m_omnibuf, intern_cstr(c"Message"));
         let m_msg_cm = ob_const_get(m_msg, intern_cstr(c"ClassMethods"));
         let c_opaque = ob_const_get(m_omnibuf, intern_cstr(c"Opaque"));
+        ob_gc_register_mark_object(c_opaque);
         OPAQUE_CLASS.store(c_opaque, Ordering::Relaxed);
 
         ob_define_method(
@@ -769,6 +770,8 @@ pub extern "C" fn Init_omnibuf_native() {
         let m_omnibuf = ob_define_module(c"OmniBuf".as_ptr());
         let decode_err = ob_const_get(m_omnibuf, intern_cstr(c"DecodeError"));
         let encode_err = ob_const_get(m_omnibuf, intern_cstr(c"EncodeError"));
+        ob_gc_register_mark_object(decode_err);
+        ob_gc_register_mark_object(encode_err);
         DECODE_ERR_CLASS.store(decode_err, Ordering::Relaxed);
         ENCODE_ERR_CLASS.store(encode_err, Ordering::Relaxed);
 
