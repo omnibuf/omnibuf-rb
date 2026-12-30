@@ -21,10 +21,19 @@ fn ruby_config(ruby: &str, key: &str) -> String {
 fn main() {
     println!("cargo:rerun-if-changed=csrc/ruby_shim.c");
     println!("cargo:rerun-if-env-changed=RUBY");
+    println!("cargo:rerun-if-env-changed=RUBY_HDR_DIR");
+    println!("cargo:rerun-if-env-changed=RUBY_ARCH_HDR_DIR");
 
-    let ruby = env::var("RUBY").unwrap_or_else(|_| "ruby".to_string());
-    let hdr_dir = ruby_config(&ruby, "rubyhdrdir");
-    let arch_hdr_dir = ruby_config(&ruby, "rubyarchhdrdir");
+    let (hdr_dir, arch_hdr_dir) = match (env::var("RUBY_HDR_DIR"), env::var("RUBY_ARCH_HDR_DIR")) {
+        (Ok(h), Ok(a)) if !h.is_empty() && !a.is_empty() => (h, a),
+        _ => {
+            let ruby = env::var("RUBY").unwrap_or_else(|_| "ruby".to_string());
+            (
+                ruby_config(&ruby, "rubyhdrdir"),
+                ruby_config(&ruby, "rubyarchhdrdir"),
+            )
+        }
+    };
 
     let mut build = cc::Build::new();
     build
@@ -36,7 +45,7 @@ fn main() {
         .warnings(false);
     build.compile("ruby_shim");
 
-    if cfg!(target_os = "macos") {
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         println!("cargo:rustc-cdylib-link-arg=-Wl,-undefined,dynamic_lookup");
     }
 }

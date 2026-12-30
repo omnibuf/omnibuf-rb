@@ -60,14 +60,29 @@ jobs:
         include:
           - platform: ruby
             runner: ubuntu-26.04
+            rust_target: ""
+            ruby_builder_suffix: ""
+            expected_arch: ""
           - platform: x86_64-linux
             runner: ubuntu-24.04
+            rust_target: ""
+            ruby_builder_suffix: ""
+            expected_arch: ""
           - platform: aarch64-linux
             runner: ubuntu-24.04-arm
+            rust_target: ""
+            ruby_builder_suffix: ""
+            expected_arch: ""
           - platform: arm64-darwin
-            runner: macos-latest
+            runner: ubuntu-24.04
+            rust_target: aarch64-apple-darwin
+            ruby_builder_suffix: macos-13-arm64
+            expected_arch: arm64
           - platform: x86_64-darwin
-            runner: macos-15-intel
+            runner: ubuntu-24.04
+            rust_target: x86_64-apple-darwin
+            ruby_builder_suffix: macos-latest
+            expected_arch: x86_64
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -75,15 +90,79 @@ jobs:
       - name: Setup Rust toolchain
         if: matrix.platform != 'ruby'
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Setup mise and cargo-zigbuild for macOS cross-compilation
+        if: matrix.rust_target != ''
+        uses: jdx/mise-action@v5
+        with:
+          install: false
+          cache: false
+
+      - name: Cross-compile and verify macOS native binaries (Ruby 3.3 and 3.4) via Zig
+        if: matrix.rust_target != ''
+        shell: bash
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "12.0"
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL "https://github.com/rust-cross/cargo-zigbuild/releases/download/v0.25.1/cargo-zigbuild-x86_64-unknown-linux-musl.tar.xz" \
+            | tar -xJf - --strip-components=1 -C "$HOME/.local/bin" cargo-zigbuild-x86_64-unknown-linux-musl/cargo-zigbuild
+          export PATH="$HOME/.local/bin:$PATH"
+          cargo zigbuild --version
+
+          NM_BIN="$(command -v llvm-nm || ls /usr/bin/llvm-nm-* /usr/lib/llvm-*/bin/llvm-nm 2>/dev/null | sort -V | tail -n 1 || true)"
+
+          build_darwin_ruby() {
+            local minor="$1"
+            local full_ver="$2"
+            local tmp_dir
+            tmp_dir="$(mktemp -d)"
+            curl -fsSL "https://github.com/ruby/ruby-builder/releases/download/toolcache/ruby-${full_ver}-${{ matrix.ruby_builder_suffix }}.tar.gz" \
+              | tar -xzf - -C "$tmp_dir" --wildcards "*/include/*"
+            local hdr_dir
+            hdr_dir="$(find "$tmp_dir" -type d -path "*/include/ruby-${minor}.0" | head -n 1)"
+            local arch_hdr_dir
+            arch_hdr_dir="$(find "$hdr_dir" -maxdepth 1 -type d -name "*-darwin*" | head -n 1)"
+            if [[ -z "$hdr_dir" || -z "$arch_hdr_dir" ]]; then
+              echo "Failed to locate Ruby ${minor} macOS headers under ${tmp_dir}" >&2
+              exit 1
+            fi
+            echo "Building for Ruby ${minor} (${{ matrix.rust_target }}) using ${hdr_dir} and ${arch_hdr_dir}"
+            for attempt in 1 2 3; do
+              if (cd ext/omnibuf_native && cargo clean -p omnibuf_native && \
+                RUBY_HDR_DIR="$hdr_dir" RUBY_ARCH_HDR_DIR="$arch_hdr_dir" \
+                mise exec zig@0.17.1 -- cargo zigbuild --release --target "${{ matrix.rust_target }}"); then
+                break
+              fi
+              if [ "$attempt" -eq 3 ]; then exit 1; fi
+              sleep $((attempt * 10))
+            done
+            mkdir -p "lib/omnibuf/${minor}"
+            cp "ext/omnibuf_native/target/${{ matrix.rust_target }}/release/libomnibuf_native.dylib" \
+              "lib/omnibuf/${minor}/omnibuf_native.bundle"
+            file "lib/omnibuf/${minor}/omnibuf_native.bundle"
+            file "lib/omnibuf/${minor}/omnibuf_native.bundle" | grep -q "Mach-O 64-bit"
+            file "lib/omnibuf/${minor}/omnibuf_native.bundle" | grep -q "${{ matrix.expected_arch }}"
+            if [[ -n "$NM_BIN" ]]; then
+              "$NM_BIN" -gU "lib/omnibuf/${minor}/omnibuf_native.bundle" | grep -q "Init_omnibuf_native"
+            fi
+            rm -rf "$tmp_dir"
+          }
+
+          build_darwin_ruby "3.3" "3.3.9"
+          build_darwin_ruby "3.4" "3.4.6"
 
       - name: Build native extension for Ruby 3.3
-        if: matrix.platform != 'ruby'
+        if: matrix.platform != 'ruby' && matrix.rust_target == ''
         uses: ruby/setup-ruby@v1
         with:
           ruby-version: '3.3'
 
       - name: Compile and verify Ruby 3.3 native binary
-        if: matrix.platform != 'ruby'
+        if: matrix.platform != 'ruby' && matrix.rust_target == ''
         shell: bash
         run: |
           set -euo pipefail
@@ -108,7 +187,7 @@ jobs:
           ruby-version: '3.4'
 
       - name: Compile and verify Ruby 3.4 native binary
-        if: matrix.platform != 'ruby'
+        if: matrix.platform != 'ruby' && matrix.rust_target == ''
         shell: bash
         run: |
           set -euo pipefail
