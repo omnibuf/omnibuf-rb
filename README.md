@@ -3,11 +3,11 @@
 [![CI](https://github.com/omnibuf/omnibuf-rb/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/omnibuf/omnibuf-rb/actions/workflows/ci.yml?query=branch%3Amain)
 [![RubyGems](https://img.shields.io/gem/v/omnibuf?label=RubyGems&color=CC342D)](https://rubygems.org/gems/omnibuf)
 [![GitHub Release](https://img.shields.io/github/v/release/omnibuf/omnibuf-rb)](https://github.com/omnibuf/omnibuf-rb/releases/latest)
-[![OmniBuf Spec: v1](https://img.shields.io/badge/OmniBuf%20Spec-v1-FF4F18)](https://omnibuf.com/spec)
+[![OmniBuf Spec: v1](https://img.shields.io/badge/OmniBuf%20Spec-v1-FF4F18)](https://omnibuf.com/spec/v1)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](./LICENSE)
 [![Website](https://img.shields.io/badge/website-omnibuf.com-111111?style=flat&labelColor=111111&color=D4FF33)](https://omnibuf.com/rb)
 
-Pure Ruby 3.3+ implementation of the [OmniBuf v1 wire specification](https://omnibuf.com/spec) with zero required runtime gem dependencies. Documentation and benchmarks live at [omnibuf.com/rb](https://omnibuf.com/rb).
+Pure Ruby 3.3+ implementation of the [OmniBuf v1 wire specification](https://omnibuf.com/spec/v1) with zero required runtime gem dependencies. Documentation and benchmarks live at [omnibuf.com/rb](https://omnibuf.com/rb).
 
 ## Install
 
