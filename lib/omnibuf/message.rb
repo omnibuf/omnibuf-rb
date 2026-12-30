@@ -103,6 +103,7 @@ module OmniBuf
       :number,
       :attr_name,
       :wire_name,
+      :slot_index,
       :kind,
       :wire_type,
       :elem_kind,
@@ -159,7 +160,7 @@ module OmniBuf
         fields.each do |f|
           next if f.oneof && msg.oneof_case(f.oneof) != f.attr_name
 
-          val = msg.instance_variable_get(:"@#{f.attr_name}")
+          val = msg.omnibuf_read_field(f)
           num = f.number
           kind = f.kind
 
@@ -245,7 +246,7 @@ module OmniBuf
             cls = f.message_class
             raise DecodeError, "omnibuf: missing message class on field ##{field_num} (#{f.attr_name})" if cls.nil?
 
-            existing = msg.instance_variable_get(:"@#{f.attr_name}")
+            existing = msg.omnibuf_read_field(f)
             if existing.is_a?(cls) && (!f.oneof || msg.oneof_case(f.oneof) == f.attr_name)
               decode_into(sub_dec, existing, merge: true)
             else
@@ -255,17 +256,17 @@ module OmniBuf
             end
           when :array
             arr_dec, _et, count = dec.read_array_header(f.elem_wire_type)
-            arr = msg.instance_variable_get(:"@#{f.attr_name}")
+            arr = msg.omnibuf_read_field(f)
             arr = [] unless arr.is_a?(Array)
             cls = f.message_class
             count.times do
               arr << read_collection_item(arr_dec, f.elem_kind, cls)
             end
             arr_dec.assert_at_end("WireArray")
-            msg.instance_variable_set(:"@#{f.attr_name}", arr)
+            msg.omnibuf_write_field(f, arr)
           when :map
             map_dec, _kt, _vt, count = dec.read_map_header(f.key_wire_type, f.val_wire_type)
-            map = msg.instance_variable_get(:"@#{f.attr_name}")
+            map = msg.omnibuf_read_field(f)
             map = {} unless map.is_a?(Hash)
             cls = f.message_class
             count.times do
@@ -273,7 +274,7 @@ module OmniBuf
               map[k] = read_collection_item(map_dec, f.val_kind, cls)
             end
             map_dec.assert_at_end("WireMap")
-            msg.instance_variable_set(:"@#{f.attr_name}", map)
+            msg.omnibuf_write_field(f, map)
           else
             assign_decoded_field(msg, f, read_scalar(dec, kind))
           end
@@ -286,7 +287,7 @@ module OmniBuf
           msg.clear_oneof!(f.oneof, except: f.attr_name)
           msg.set_oneof_case!(f.oneof, f.attr_name)
         end
-        msg.instance_variable_set(:"@#{f.attr_name}", val)
+        msg.omnibuf_write_field(f, val)
       end
 
       def schema_meta_for_value(msg, schema_depth = 1)
@@ -300,7 +301,7 @@ module OmniBuf
           fields_map[f.number] = f.wire_name
           next unless can_expand && !f.message_class_ref.nil?
 
-          val = msg.instance_variable_get(:"@#{f.attr_name}")
+          val = msg.omnibuf_read_field(f)
           case f.kind
           when :message
             children_map[f.number] = schema_meta_for_value(val, schema_depth + 2) if val.is_a?(Message)
@@ -440,6 +441,7 @@ module OmniBuf
 
     def self.included(base)
       base.extend(ClassMethods)
+      Native.install_message_allocator(base) if defined?(OmniBuf::NATIVE_AVAILABLE) && OmniBuf::NATIVE_AVAILABLE
     end
 
     module ClassMethods
@@ -517,10 +519,15 @@ module OmniBuf
         msg_ref = class_name || type
         oneof_group = @current_oneof
 
+        slot_idx = (@omnibuf_slot_count ||= 0)
+        @omnibuf_slot_count += 1
+        Native.set_class_slot_count(self, @omnibuf_slot_count) if OmniBuf::NATIVE_AVAILABLE
+
         fdef = FieldDef.new(
           number: number,
           attr_name: attr_sym,
           wire_name: (name || attr_sym).to_s,
+          slot_index: slot_idx,
           kind: kind,
           wire_type: wire_type,
           elem_kind: elem_kind,
@@ -540,18 +547,45 @@ module OmniBuf
         @omnibuf_fields_ordered = nil
         @omnibuf_native_schema_id = nil
 
+        define_field_accessors(attr_sym, slot_idx, kind, oneof_group)
+      end
+
+      def define_field_accessors(attr_sym, slot_idx, kind, oneof_group)
         if oneof_group
-          omnibuf_oneofs[oneof_group] << fdef
-          define_method(attr_sym) { instance_variable_get(:"@#{attr_sym}") }
-          define_method(:"#{attr_sym}=") do |val|
-            clear_oneof!(oneof_group, except: attr_sym)
-            if val.nil?
-              set_oneof_case!(oneof_group, nil)
-              instance_variable_set(:"@#{attr_sym}", Kind.default_value(kind))
-            else
-              set_oneof_case!(oneof_group, attr_sym)
-              instance_variable_set(:"@#{attr_sym}", val)
+          omnibuf_oneofs[oneof_group] << omnibuf_fields_by_name[attr_sym]
+          if OmniBuf::NATIVE_AVAILABLE
+            unless Native.define_slot_getter(self, attr_sym.to_s, slot_idx)
+              define_method(attr_sym) { _omnibuf_get_slot(slot_idx) }
             end
+            define_method(:"#{attr_sym}=") do |val|
+              clear_oneof!(oneof_group, except: attr_sym)
+              if val.nil?
+                set_oneof_case!(oneof_group, nil)
+                _omnibuf_set_slot(slot_idx, Kind.default_value(kind))
+              else
+                set_oneof_case!(oneof_group, attr_sym)
+                _omnibuf_set_slot(slot_idx, val)
+              end
+            end
+          else
+            define_method(attr_sym) { instance_variable_get(:"@#{attr_sym}") }
+            define_method(:"#{attr_sym}=") do |val|
+              clear_oneof!(oneof_group, except: attr_sym)
+              if val.nil?
+                set_oneof_case!(oneof_group, nil)
+                instance_variable_set(:"@#{attr_sym}", Kind.default_value(kind))
+              else
+                set_oneof_case!(oneof_group, attr_sym)
+                instance_variable_set(:"@#{attr_sym}", val)
+              end
+            end
+          end
+        elsif OmniBuf::NATIVE_AVAILABLE
+          unless Native.define_slot_getter(self, attr_sym.to_s, slot_idx)
+            define_method(attr_sym) { _omnibuf_get_slot(slot_idx) }
+          end
+          unless Native.define_slot_setter(self, "#{attr_sym}=", slot_idx)
+            define_method(:"#{attr_sym}=") { |val| _omnibuf_set_slot(slot_idx, val) }
           end
         else
           attr_accessor attr_sym
@@ -575,6 +609,7 @@ module OmniBuf
           {
             number: f.number,
             attr: f.attr_name.to_s,
+            slot: f.slot_index,
             kind: f.kind.to_s,
             omit_empty: f.omit_empty,
             elem_kind: f.elem_kind&.to_s,
@@ -614,19 +649,49 @@ module OmniBuf
       end
     end
 
+    def omnibuf_read_field(fdef)
+      if OmniBuf::NATIVE_AVAILABLE
+        _omnibuf_get_slot(fdef.slot_index)
+      else
+        instance_variable_get(:"@#{fdef.attr_name}")
+      end
+    end
+
+    def omnibuf_write_field(fdef, val)
+      if OmniBuf::NATIVE_AVAILABLE
+        _omnibuf_set_slot(fdef.slot_index, val)
+      else
+        instance_variable_set(:"@#{fdef.attr_name}", val)
+      end
+    end
+
     def reset_omnibuf_fields!
-      @omnibuf_oneof_cases = {}
+      if OmniBuf::NATIVE_AVAILABLE
+        _omnibuf_set_oneof_cases({}) unless self.class.omnibuf_oneofs.empty?
+      else
+        @omnibuf_oneof_cases = {}
+      end
       self.class.omnibuf_fields_ordered.each do |f|
-        instance_variable_set(:"@#{f.attr_name}", Kind.default_value(f.kind))
+        omnibuf_write_field(f, Kind.default_value(f.kind))
       end
     end
 
     def oneof_case(group_name)
-      @omnibuf_oneof_cases&.[](group_name.to_sym)
+      cases = OmniBuf::NATIVE_AVAILABLE ? _omnibuf_get_oneof_cases : @omnibuf_oneof_cases
+      cases&.[](group_name.to_sym)
     end
 
     def set_oneof_case!(group_name, attr_sym)
-      (@omnibuf_oneof_cases ||= {})[group_name.to_sym] = attr_sym
+      if OmniBuf::NATIVE_AVAILABLE
+        cases = _omnibuf_get_oneof_cases
+        if cases.nil?
+          cases = {}
+          _omnibuf_set_oneof_cases(cases)
+        end
+        cases[group_name.to_sym] = attr_sym
+      else
+        (@omnibuf_oneof_cases ||= {})[group_name.to_sym] = attr_sym
+      end
     end
 
     def clear_oneof!(group_name, except: nil)
@@ -634,7 +699,7 @@ module OmniBuf
       members.each do |f|
         next if f.attr_name == except
 
-        instance_variable_set(:"@#{f.attr_name}", Kind.default_value(f.kind))
+        omnibuf_write_field(f, Kind.default_value(f.kind))
       end
     end
 
@@ -675,7 +740,7 @@ module OmniBuf
       return false unless other.instance_of?(self.class)
 
       self.class.omnibuf_fields_ordered.all? do |f|
-        instance_variable_get(:"@#{f.attr_name}") == other.instance_variable_get(:"@#{f.attr_name}")
+        omnibuf_read_field(f) == other.omnibuf_read_field(f)
       end
     end
   end

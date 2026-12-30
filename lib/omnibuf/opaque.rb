@@ -16,9 +16,12 @@ module OmniBuf
     end
 
     def raw_bytes
-      return @buf if @start_pos == 0 && @end_pos == @buf.bytesize
+      b = buf
+      s = start_pos
+      e = end_pos
+      return b if s == 0 && e == b.bytesize
 
-      @buf.byteslice(@start_pos, @end_pos - @start_pos)
+      b.byteslice(s, e - s)
     end
 
     # Scans buf[start_pos...end_pos] in O(fields) and returns [val_start, val_end, wire_type]
@@ -99,8 +102,8 @@ module OmniBuf
     end
 
     def get_uint32(field_num)
-      if OmniBuf.native? && !@replacements&.key?(field_num)
-        return Native.opaque_get_uint32(@buf, @start_pos, @end_pos, field_num)
+      if OmniBuf.native? && !reps_hash&.key?(field_num)
+        return Native.opaque_get_uint32(buf, start_pos, end_pos, field_num)
       end
 
       src_buf, hit = locate_effective(field_num, Wire::WIRE_UINT)
@@ -111,8 +114,8 @@ module OmniBuf
     end
 
     def get_uint64(field_num)
-      if OmniBuf.native? && !@replacements&.key?(field_num)
-        return Native.opaque_get_uint64(@buf, @start_pos, @end_pos, field_num)
+      if OmniBuf.native? && !reps_hash&.key?(field_num)
+        return Native.opaque_get_uint64(buf, start_pos, end_pos, field_num)
       end
 
       src_buf, hit = locate_effective(field_num, Wire::WIRE_UINT)
@@ -124,8 +127,8 @@ module OmniBuf
     alias _get_uint64_ruby get_uint64
 
     def get_sint32(field_num)
-      if OmniBuf.native? && !@replacements&.key?(field_num)
-        return Native.opaque_get_sint32(@buf, @start_pos, @end_pos, field_num)
+      if OmniBuf.native? && !reps_hash&.key?(field_num)
+        return Native.opaque_get_sint32(buf, start_pos, end_pos, field_num)
       end
 
       src_buf, hit = locate_effective(field_num, Wire::WIRE_SINT)
@@ -136,8 +139,8 @@ module OmniBuf
     end
 
     def get_sint64(field_num)
-      if OmniBuf.native? && !@replacements&.key?(field_num)
-        return Native.opaque_get_sint64(@buf, @start_pos, @end_pos, field_num)
+      if OmniBuf.native? && !reps_hash&.key?(field_num)
+        return Native.opaque_get_sint64(buf, start_pos, end_pos, field_num)
       end
 
       src_buf, hit = locate_effective(field_num, Wire::WIRE_SINT)
@@ -148,8 +151,8 @@ module OmniBuf
     end
 
     def get_bool(field_num)
-      if OmniBuf.native? && !@replacements&.key?(field_num)
-        return Native.opaque_get_bool(@buf, @start_pos, @end_pos, field_num)
+      if OmniBuf.native? && !reps_hash&.key?(field_num)
+        return Native.opaque_get_bool(buf, start_pos, end_pos, field_num)
       end
 
       _src_buf, hit = locate_effective(field_num, Wire::WIRE_BOOL_FALSE)
@@ -159,8 +162,8 @@ module OmniBuf
     end
 
     def get_fixed32(field_num)
-      if OmniBuf.native? && !@replacements&.key?(field_num)
-        return Native.opaque_get_fixed32(@buf, @start_pos, @end_pos, field_num)
+      if OmniBuf.native? && !reps_hash&.key?(field_num)
+        return Native.opaque_get_fixed32(buf, start_pos, end_pos, field_num)
       end
 
       src_buf, hit = locate_effective(field_num, Wire::WIRE_FIXED32)
@@ -170,8 +173,8 @@ module OmniBuf
     end
 
     def get_sfixed32(field_num)
-      if OmniBuf.native? && !@replacements&.key?(field_num)
-        return Native.opaque_get_sfixed32(@buf, @start_pos, @end_pos, field_num)
+      if OmniBuf.native? && !reps_hash&.key?(field_num)
+        return Native.opaque_get_sfixed32(buf, start_pos, end_pos, field_num)
       end
 
       src_buf, hit = locate_effective(field_num, Wire::WIRE_SFIXED32)
@@ -181,8 +184,8 @@ module OmniBuf
     end
 
     def get_fixed64(field_num)
-      if OmniBuf.native? && !@replacements&.key?(field_num)
-        return Native.opaque_get_fixed64(@buf, @start_pos, @end_pos, field_num)
+      if OmniBuf.native? && !reps_hash&.key?(field_num)
+        return Native.opaque_get_fixed64(buf, start_pos, end_pos, field_num)
       end
 
       src_buf, hit = locate_effective(field_num, Wire::WIRE_FIXED64)
@@ -192,8 +195,8 @@ module OmniBuf
     end
 
     def get_sfixed64(field_num)
-      if OmniBuf.native? && !@replacements&.key?(field_num)
-        return Native.opaque_get_sfixed64(@buf, @start_pos, @end_pos, field_num)
+      if OmniBuf.native? && !reps_hash&.key?(field_num)
+        return Native.opaque_get_sfixed64(buf, start_pos, end_pos, field_num)
       end
 
       src_buf, hit = locate_effective(field_num, Wire::WIRE_SFIXED64)
@@ -203,8 +206,8 @@ module OmniBuf
     end
 
     def get_float32(field_num)
-      if OmniBuf.native? && !@replacements&.key?(field_num)
-        return Native.opaque_get_float32(@buf, @start_pos, @end_pos, field_num)
+      if OmniBuf.native? && !reps_hash&.key?(field_num)
+        return Native.opaque_get_float32(buf, start_pos, end_pos, field_num)
       end
 
       src_buf, hit = locate_effective(field_num, Wire::WIRE_FLOAT32)
@@ -214,8 +217,8 @@ module OmniBuf
     end
 
     def get_float64(field_num)
-      if OmniBuf.native? && !@replacements&.key?(field_num)
-        return Native.opaque_get_float64(@buf, @start_pos, @end_pos, field_num)
+      if OmniBuf.native? && !reps_hash&.key?(field_num)
+        return Native.opaque_get_float64(buf, start_pos, end_pos, field_num)
       end
 
       src_buf, hit = locate_effective(field_num, Wire::WIRE_FLOAT64)
@@ -225,8 +228,8 @@ module OmniBuf
     end
 
     def get_string(field_num)
-      if OmniBuf.native? && !@replacements&.key?(field_num)
-        return Native.opaque_get_string(@buf, @start_pos, @end_pos, field_num)
+      if OmniBuf.native? && !reps_hash&.key?(field_num)
+        return Native.opaque_get_string(buf, start_pos, end_pos, field_num)
       end
 
       src_buf, hit = locate_effective(field_num, Wire::WIRE_STRING)
@@ -238,8 +241,8 @@ module OmniBuf
     alias _get_string_ruby get_string
 
     def get_bytes(field_num)
-      if OmniBuf.native? && !@replacements&.key?(field_num)
-        return Native.opaque_get_bytes(@buf, @start_pos, @end_pos, field_num)
+      if OmniBuf.native? && !reps_hash&.key?(field_num)
+        return Native.opaque_get_bytes(buf, start_pos, end_pos, field_num)
       end
 
       src_buf, hit = locate_effective(field_num, Wire::WIRE_BYTES)
@@ -253,8 +256,9 @@ module OmniBuf
 
     # Returns a nested Opaque view over the submessage at field_num without decoding sibling fields.
     def opaque_submessage(field_num)
-      if @replacements&.key?(field_num)
-        rep = @replacements[field_num]
+      reps = reps_hash
+      if reps&.key?(field_num)
+        rep = reps[field_num]
         return nil if rep.empty?
 
         ranges = Opaque.locate_all_length_prefixed(rep, 0, rep.bytesize, field_num, Wire::WIRE_SUB_MSG, 0)
@@ -269,37 +273,42 @@ module OmniBuf
         return Opaque.new(merged)
       end
 
+      b = buf
+      sp = start_pos
+      ep = end_pos
+
       if OmniBuf.native?
-        located = Native.opaque_locate_submsg(@buf, @start_pos, @end_pos, field_num)
+        located = Native.opaque_locate_submsg(b, sp, ep, field_num)
         return nil if located.nil?
-        return Opaque.new(@buf, located[0], located[1]) if located.is_a?(Array)
+        return Opaque.new(b, located[0], located[1]) if located.is_a?(Array)
 
         return Opaque.new(located)
       end
 
-      ranges = Opaque.locate_all_length_prefixed(@buf, @start_pos, @end_pos, field_num, Wire::WIRE_SUB_MSG, 0)
+      ranges = Opaque.locate_all_length_prefixed(b, sp, ep, field_num, Wire::WIRE_SUB_MSG, 0)
       return nil if ranges.empty?
-      return Opaque.new(@buf, ranges[0][0], ranges[0][1]) if ranges.length == 1
+      return Opaque.new(b, ranges[0][0], ranges[0][1]) if ranges.length == 1
 
       merged = String.new(encoding: Encoding::BINARY)
       ranges.each do |s, e|
-        Wire.validate_message(@buf, s, e)
-        merged << @buf.byteslice(s, e - s)
+        Wire.validate_message(b, s, e)
+        merged << b.byteslice(s, e - s)
       end
       Opaque.new(merged)
     end
     alias _opaque_submessage_ruby opaque_submessage
 
     def get_submessage(field_num, message_class)
-      if OmniBuf.native? && !@replacements&.key?(field_num) && message_class < Message
-        located = Native.opaque_locate_submsg(@buf, @start_pos, @end_pos, field_num)
+      if OmniBuf.native? && !reps_hash&.key?(field_num) && message_class < Message
+        b = buf
+        located = Native.opaque_locate_submsg(b, start_pos, end_pos, field_num)
         return nil if located.nil?
 
         schema_id = message_class.omnibuf_native_schema_id
         if schema_id
           if located.is_a?(Array)
             return Native.decode_slice_schema(
-              schema_id, @buf, located[0], located[1], Wire::MAX_NESTING_DEPTH, Wire::DEFAULT_MAX_ELEMENTS
+              schema_id, b, located[0], located[1], Wire::MAX_NESTING_DEPTH, Wire::DEFAULT_MAX_ELEMENTS
             )
           end
           return Native.decode_schema(schema_id, located, Wire::MAX_NESTING_DEPTH, Wire::DEFAULT_MAX_ELEMENTS)
@@ -352,32 +361,32 @@ module OmniBuf
 
     # Stages a field replacement to be spliced into the packet upon #marshal.
     def splice_field(field_num, kind, value, of: nil, key: nil, value_kind: nil, deterministic: true)
-      reps = (@replacements ||= {})
-
       if %i[message submsg].include?(kind) && !value.nil? && value.is_a?(Message) && OmniBuf.native?
         schema_id = value.class.omnibuf_native_schema_id
         if schema_id
-          reps[field_num] = Native.encode_submsg_field(field_num, schema_id, value, deterministic)
+          stage_rep(field_num, Native.encode_submsg_field(field_num, schema_id, value, deterministic))
           return self
         end
       end
 
       if kind == :uint64 && !value.nil?
-        reps[field_num] = if OmniBuf.native?
-                            Native.encode_uint64_field(field_num, value)
-                          else
-                            Wire.encode_tag(field_num, Wire::WIRE_UINT) << Wire.encode_varint(value)
-                          end
+        raw = if OmniBuf.native?
+                Native.encode_uint64_field(field_num, value)
+              else
+                Wire.encode_tag(field_num, Wire::WIRE_UINT) << Wire.encode_varint(value)
+              end
+        stage_rep(field_num, raw)
         return self
       end
 
       if kind == :uint32 && !value.nil?
         v32 = value & Wire::UINT32_MAX
-        reps[field_num] = if OmniBuf.native?
-                            Native.encode_uint64_field(field_num, v32)
-                          else
-                            Wire.encode_tag(field_num, Wire::WIRE_UINT) << Wire.encode_varint(v32)
-                          end
+        raw = if OmniBuf.native?
+                Native.encode_uint64_field(field_num, v32)
+              else
+                Wire.encode_tag(field_num, Wire::WIRE_UINT) << Wire.encode_varint(v32)
+              end
+        stage_rep(field_num, raw)
         return self
       end
 
@@ -385,7 +394,7 @@ module OmniBuf
       case kind
       when :message, :submsg
         if value.nil?
-          reps[field_num] = "".b
+          stage_rep(field_num, "".b)
           return self
         end
         enc.write_tag(field_num, Wire::WIRE_SUB_MSG)
@@ -398,7 +407,7 @@ module OmniBuf
         enc.end_container
       when :array
         if value.nil? || value.empty?
-          reps[field_num] = "".b
+          stage_rep(field_num, "".b)
           return self
         end
         elem_kind = Message::Kind.normalize(of)
@@ -413,7 +422,7 @@ module OmniBuf
         enc.end_container
       when :map
         if value.nil? || value.empty?
-          reps[field_num] = "".b
+          stage_rep(field_num, "".b)
           return self
         end
         k_kind = Message::Kind.normalize(key)
@@ -433,32 +442,33 @@ module OmniBuf
         enc.end_container
       else
         if value.nil?
-          reps[field_num] = "".b
+          stage_rep(field_num, "".b)
           return self
         end
         Message::Codec.write_scalar_field(enc, field_num, Message::Kind.normalize(kind), value)
       end
 
-      reps[field_num] = enc.finish
+      stage_rep(field_num, enc.finish)
       self
     end
+    alias _splice_field_ruby splice_field
 
     def set_raw_field(field_num, encoded_field)
-      (@replacements ||= {})[field_num] = encoded_field ? encoded_field.b : "".b
+      stage_rep(field_num, encoded_field ? encoded_field.b : "".b)
       self
     end
 
     def delete_field(field_num)
-      (@replacements ||= {})[field_num] = "".b
+      stage_rep(field_num, "".b)
       self
     end
 
     # Produces the updated packet by splicing staged replacements without decoding untouched fields.
     def marshal(prefix: "".b)
-      reps = @replacements || EMPTY_REPLACEMENTS
+      reps = reps_hash || EMPTY_REPLACEMENTS
       if OmniBuf.native?
         prefix_bin = prefix.encoding == Encoding::BINARY ? prefix : prefix.b
-        return Native.opaque_splice(prefix_bin, @buf, @start_pos, @end_pos, reps)
+        return Native.opaque_splice(prefix_bin, buf, start_pos, end_pos, reps)
       end
 
       Wire.splice_fields(prefix, raw_bytes, reps)
@@ -467,26 +477,42 @@ module OmniBuf
 
     private
 
+    def reps_hash
+      OmniBuf::NATIVE_AVAILABLE ? _opaque_reps_hash : @replacements
+    end
+
+    def stage_rep(field_num, raw_str)
+      if OmniBuf::NATIVE_AVAILABLE
+        _opaque_set_rep(field_num, raw_str)
+      else
+        (@replacements ||= {})[field_num] = raw_str
+      end
+    end
+
     def locate_effective(field_num, expected_wire_type)
-      if @replacements&.key?(field_num)
-        rep = @replacements[field_num]
+      reps = reps_hash
+      if reps&.key?(field_num)
+        rep = reps[field_num]
         return [rep, nil] if rep.empty?
 
         return [rep, Opaque.locate_last(rep, 0, rep.bytesize, field_num, expected_wire_type)]
       end
 
-      [@buf, Opaque.locate_last(@buf, @start_pos, @end_pos, field_num, expected_wire_type)]
+      b = buf
+      [b, Opaque.locate_last(b, start_pos, end_pos, field_num, expected_wire_type)]
     end
 
     def locate_all_raw_effective(field_num, expected_wire_type)
-      if @replacements&.key?(field_num)
-        rep = @replacements[field_num]
+      reps = reps_hash
+      if reps&.key?(field_num)
+        rep = reps[field_num]
         return [rep, []] if rep.empty?
 
         return [rep, Opaque.locate_all_raw_ranges(rep, 0, rep.bytesize, field_num, expected_wire_type)]
       end
 
-      [@buf, Opaque.locate_all_raw_ranges(@buf, @start_pos, @end_pos, field_num, expected_wire_type)]
+      b = buf
+      [b, Opaque.locate_all_raw_ranges(b, start_pos, end_pos, field_num, expected_wire_type)]
     end
   end
 end

@@ -32,6 +32,7 @@ fn main() {
         .include(&hdr_dir)
         .include(&arch_hdr_dir)
         .opt_level(3)
+        .flag_if_supported("-mno-outline")
         .warnings(false);
     build.compile("ruby_shim");
 

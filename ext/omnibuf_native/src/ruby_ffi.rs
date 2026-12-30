@@ -16,6 +16,7 @@ pub const POSFIXNUM_MAX: u64 = (1u64 << 62) - 1;
 
 pub fn init_ruby_constants() {
     unsafe {
+        ob_init_shim();
         QNIL_VAL.store(ob_qnil(), Ordering::Relaxed);
         QFALSE_VAL.store(ob_qfalse(), Ordering::Relaxed);
         QTRUE_VAL.store(ob_qtrue(), Ordering::Relaxed);
@@ -118,7 +119,36 @@ pub const ST_CONTINUE: c_int = 0;
 pub const ST_STOP: c_int = 1;
 pub const RB_PASS_KEYWORDS: c_int = 1;
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ObCField {
+    pub slot_idx: u16,
+    pub kind: u8,
+    pub elem_kind: u8,
+    pub elem_wt: u8,
+    pub omit_empty: u8,
+    pub tag_len: u8,
+    pub bool_true_tag_len: u8,
+    pub tag_u16: u16,
+    pub bool_true_tag_u16: u16,
+    pub sub_schema_id: u32,
+}
+
 unsafe extern "C" {
+    pub fn ob_init_shim();
+    pub fn ob_set_native_enabled(enabled: c_int);
+    pub fn ob_c_schema_register(
+        schema_id: usize,
+        klass: VALUE,
+        has_oneofs: u8,
+        has_long_tag: u8,
+        min_cap: u32,
+        fields: *const ObCField,
+        field_count: u32,
+    );
+    pub fn ob_c_fast_msg_to_omnibuf(argc: c_int, argv: *const VALUE, recv: VALUE) -> VALUE;
+    pub fn ob_c_try_encode_submsg_field(field_num: i64, schema_id: usize, obj: VALUE) -> VALUE;
+
     pub fn ob_qnil() -> VALUE;
     pub fn ob_qfalse() -> VALUE;
     pub fn ob_qtrue() -> VALUE;
@@ -146,7 +176,9 @@ unsafe extern "C" {
         utf8_ok_out: *mut c_int,
     ) -> c_int;
     pub fn ob_rstring_bytes_info(v: VALUE, ptr_out: *mut *const u8, len_out: *mut usize) -> c_int;
+    pub fn ob_rstring_is_binary(v: VALUE) -> c_int;
     pub fn ob_str_new_bin(ptr: *const u8, len: usize) -> VALUE;
+    pub fn ob_str_new_bin_uninit(len: usize, ptr_out: *mut *mut u8) -> VALUE;
     pub fn ob_str_new_utf8_ascii(ptr: *const u8, len: usize) -> VALUE;
     pub fn ob_str_new_utf8_valid(ptr: *const u8, len: usize) -> VALUE;
 
@@ -154,6 +186,7 @@ unsafe extern "C" {
     pub fn ob_rarray_len(v: VALUE) -> usize;
     pub fn ob_rarray_const_ptr(v: VALUE) -> *const VALUE;
     pub fn ob_ary_new_capa(capa: usize) -> VALUE;
+    pub fn ob_ary_new_from_values(vals: *const VALUE, count: usize) -> VALUE;
     pub fn ob_ary_push(ary: VALUE, elem: VALUE) -> VALUE;
     pub fn ob_ary_push_u64s(ary: VALUE, vals: *const u64, count: usize);
 
@@ -163,10 +196,60 @@ unsafe extern "C" {
     pub fn ob_hash_aset(h: VALUE, k: VALUE, v: VALUE) -> VALUE;
     pub fn ob_hash_foreach(h: VALUE, func: HashIterFn, arg: VALUE);
 
-    pub fn ob_obj_alloc(klass: VALUE) -> VALUE;
-    pub fn ob_ivar_get(obj: VALUE, id: ID) -> VALUE;
-    pub fn ob_ivar_set(obj: VALUE, id: ID, val: VALUE) -> VALUE;
-    pub fn ob_read_ivars(obj: VALUE, ids: *const ID, out: *mut VALUE, count: usize);
+    // ObMsg TypedData helpers
+    pub fn ob_define_msg_alloc_func(klass: VALUE);
+    pub fn ob_msg_alloc_raw(klass: VALUE, capacity: u32, schema_id: usize) -> VALUE;
+    pub fn ob_msg_alloc_with_slots(
+        klass: VALUE,
+        capacity: u32,
+        schema_id: usize,
+        src_slots: *const VALUE,
+    ) -> VALUE;
+    pub fn ob_msg_inspect(
+        obj: VALUE,
+        schema_id_out: *mut usize,
+        slots_out: *mut *const VALUE,
+        cap_out: *mut u32,
+    ) -> c_int;
+    pub fn ob_msg_set_schema_id(obj: VALUE, schema_id: usize);
+    pub fn ob_msg_get_slot(obj: VALUE, idx: u32) -> VALUE;
+    pub fn ob_msg_set_slot(obj: VALUE, idx: u32, val: VALUE);
+    pub fn ob_msg_get_oneof_cases(obj: VALUE) -> VALUE;
+    pub fn ob_msg_set_oneof_cases(obj: VALUE, h: VALUE);
+    pub fn ob_msg_initialize_copy(copy: VALUE, orig: VALUE) -> VALUE;
+    pub fn ob_define_slot_getter(klass: VALUE, name: *const c_char, slot: u32) -> c_int;
+    pub fn ob_define_slot_setter(klass: VALUE, name: *const c_char, slot: u32) -> c_int;
+
+    // ObOpaque TypedData helpers
+    pub fn ob_define_opaque_alloc_func(klass: VALUE);
+    pub fn ob_opaque_new_raw(klass: VALUE, buf: VALUE, start_pos: usize, end_pos: usize) -> VALUE;
+    pub fn ob_opaque_init(obj: VALUE, buf: VALUE, start_pos: usize, end_pos: usize);
+    pub fn ob_opaque_initialize_copy(copy: VALUE, orig: VALUE) -> VALUE;
+    pub fn ob_opaque_inspect(
+        obj: VALUE,
+        buf_out: *mut VALUE,
+        start_out: *mut usize,
+        end_out: *mut usize,
+        overflow_out: *mut VALUE,
+        inline_count_out: *mut u8,
+    ) -> c_int;
+    pub fn ob_opaque_has_inline_rep(obj: VALUE, field_num: u64) -> c_int;
+    pub fn ob_opaque_get_inline_rep_at(
+        obj: VALUE,
+        idx: u8,
+        field_num_out: *mut u64,
+        is_inline_out: *mut u8,
+        raw_str_out: *mut VALUE,
+        inline_ptr_out: *mut *const u8,
+        inline_len_out: *mut u8,
+    );
+    pub fn ob_opaque_reps_hash(obj: VALUE) -> VALUE;
+    pub fn ob_opaque_set_rep_str(obj: VALUE, field_num: u64, raw_str: VALUE);
+    pub fn ob_opaque_set_rep_inline(obj: VALUE, field_num: u64, bytes: *const u8, len: u8);
+    pub fn ob_opaque_buf_getter(self_v: VALUE) -> VALUE;
+    pub fn ob_opaque_start_pos_getter(self_v: VALUE) -> VALUE;
+    pub fn ob_opaque_end_pos_getter(self_v: VALUE) -> VALUE;
+
     pub fn ob_obj_class(obj: VALUE) -> VALUE;
     pub fn ob_obj_is_kind_of(obj: VALUE, klass: VALUE) -> c_int;
 
@@ -238,6 +321,13 @@ pub fn intern_cstr(name: &CStr) -> ID {
 #[inline(always)]
 pub fn make_bin_str(bytes: &[u8]) -> VALUE {
     unsafe { ob_str_new_bin(bytes.as_ptr(), bytes.len()) }
+}
+
+#[inline(always)]
+pub fn make_bin_str_uninit(len: usize) -> (VALUE, *mut u8) {
+    let mut ptr: *mut u8 = std::ptr::null_mut();
+    let val = unsafe { ob_str_new_bin_uninit(len, &raw mut ptr) };
+    (val, ptr)
 }
 
 #[inline(always)]

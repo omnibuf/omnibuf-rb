@@ -5,16 +5,19 @@ use omnibuf_core::wire::{MAX_FIELD_NUMBER, MAX_NESTING_DEPTH, WIRE_SUB_MSG, enco
 
 use crate::NativeError;
 use crate::ruby_ffi::{
-    ST_CONTINUE, VALUE, fast_try_num2dbl, fast_try_num2i64, fast_try_num2u64, gc_guard, is_nil,
-    is_truthy, make_bin_str, ob_hash_foreach, ob_hash_lookup, ob_hash_p, ob_hash_size, ob_ivar_get,
-    ob_obj_class, ob_obj_is_kind_of, ob_rarray_info, ob_read_ivars, ob_rstring_bytes_info,
-    ob_rstring_info,
+    ST_CONTINUE, VALUE, fast_qnil, fast_try_num2dbl, fast_try_num2i64, fast_try_num2u64, gc_guard,
+    is_nil, is_truthy, make_bin_str, make_bin_str_uninit, ob_hash_foreach, ob_hash_lookup,
+    ob_hash_p, ob_hash_size, ob_msg_get_oneof_cases, ob_msg_inspect, ob_msg_set_schema_id,
+    ob_obj_class, ob_obj_is_kind_of, ob_rarray_info, ob_rstring_bytes_info, ob_rstring_info,
+    ob_rstring_ptr, rstring_bytes,
 };
 use crate::schema::{ElemKind, FieldDef, FieldKind, ScalarKind, SchemaDef, with_schemas};
 use crate::simd::is_ascii_simd;
 
 const INITIAL_BUF_LEN: usize = 8192;
 const MAX_RETAINED_BUF_LEN: usize = 262_144;
+const LARGE_BLOB_THRESHOLD: usize = 2048;
+const MAX_DEFERRED_BLOBS: usize = 16;
 
 thread_local! {
     static ENCODE_BUF: RefCell<Vec<u8>> = RefCell::new(vec![0u8; INITIAL_BUF_LEN]);
@@ -48,28 +51,73 @@ fn with_encode_buf<R>(
     })
 }
 
+#[derive(Clone, Copy)]
+struct DeferredBlob {
+    /// Bytes already stored in `ENCODE_BUF` to the right (after) this blob.
+    buf_written_after: usize,
+    /// Ruby String VALUE (kept on the C/Rust stack so CRuby's conservative GC pins it).
+    val: VALUE,
+    len: usize,
+}
+
 /// Backward-writing byte buffer that emits container length prefixes directly
-/// after encoding children, avoiding memmove shifts on containers >16 KiB.
+/// after encoding children, avoiding memmove shifts on containers >16 KiB,
+/// and defers large string/bytes blobs so they are copied once straight into
+/// the final Ruby String.
 struct RevBuf<'a> {
     buf: &'a mut Vec<u8>,
     pos: usize,
+    deferred_bytes: usize,
+    blobs: [DeferredBlob; MAX_DEFERRED_BLOBS],
+    blobs_len: usize,
 }
 
 impl<'a> RevBuf<'a> {
     #[inline(always)]
     fn new(buf: &'a mut Vec<u8>) -> Self {
         let pos = buf.len();
-        Self { buf, pos }
+        Self {
+            buf,
+            pos,
+            deferred_bytes: 0,
+            blobs: [DeferredBlob {
+                buf_written_after: 0,
+                val: 0,
+                len: 0,
+            }; MAX_DEFERRED_BLOBS],
+            blobs_len: 0,
+        }
     }
 
     #[inline(always)]
-    fn written(&self) -> usize {
+    fn buf_written(&self) -> usize {
         self.buf.len() - self.pos
     }
 
     #[inline(always)]
-    fn as_slice(&self) -> &[u8] {
+    fn written(&self) -> usize {
+        (self.buf.len() - self.pos) + self.deferred_bytes
+    }
+
+    #[inline(always)]
+    fn as_buf_slice(&self) -> &[u8] {
         unsafe { self.buf.get_unchecked(self.pos..) }
+    }
+
+    #[inline(always)]
+    fn defer_blob(&mut self, val: VALUE, len: usize) -> bool {
+        if self.blobs_len < MAX_DEFERRED_BLOBS {
+            self.blobs[self.blobs_len] = DeferredBlob {
+                buf_written_after: self.buf_written(),
+                val,
+                len,
+            };
+            self.blobs_len += 1;
+            self.deferred_bytes += len;
+            true
+        } else {
+            false
+        }
     }
 
     #[inline(always)]
@@ -182,6 +230,82 @@ impl<'a> RevBuf<'a> {
             self.write_varint(body_len as u64);
         }
     }
+
+    #[inline(always)]
+    fn finish_to_bin_str(self, root_guard: VALUE) -> VALUE {
+        if self.blobs_len == 0 {
+            let s = make_bin_str(self.as_buf_slice());
+            gc_guard(root_guard);
+            return s;
+        }
+        self.finish_with_blobs(root_guard)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn finish_with_blobs(self, root_guard: VALUE) -> VALUE {
+        let total_len = self.written();
+        let (str_val, dst_ptr) = make_bin_str_uninit(total_len);
+        let buf_slice = self.as_buf_slice();
+        let buf_len = buf_slice.len();
+        let mut buf_cursor = 0usize;
+        let mut dst_cursor = 0usize;
+
+        for i in (0..self.blobs_len).rev() {
+            let blob = self.blobs[i];
+            let split = buf_len - blob.buf_written_after;
+            let prefix_chunk = split - buf_cursor;
+            if prefix_chunk > 0 {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        buf_slice.as_ptr().add(buf_cursor),
+                        dst_ptr.add(dst_cursor),
+                        prefix_chunk,
+                    );
+                }
+                dst_cursor += prefix_chunk;
+                buf_cursor = split;
+            }
+            // Re-fetch RSTRING_PTR after make_bin_str_uninit so GC compaction is handled safely.
+            let src_ptr = unsafe { ob_rstring_ptr(blob.val) };
+            unsafe {
+                std::ptr::copy_nonoverlapping(src_ptr, dst_ptr.add(dst_cursor), blob.len);
+            }
+            dst_cursor += blob.len;
+        }
+
+        let rem = buf_len - buf_cursor;
+        if rem > 0 {
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    buf_slice.as_ptr().add(buf_cursor),
+                    dst_ptr.add(dst_cursor),
+                    rem,
+                );
+            }
+        }
+
+        std::hint::black_box(&self.blobs);
+        gc_guard(root_guard);
+        str_val
+    }
+}
+
+#[inline(always)]
+fn validate_string_val(v: VALUE) -> Result<(*const u8, usize), NativeError> {
+    let mut ptr: *const u8 = std::ptr::null();
+    let mut len: usize = 0;
+    let mut utf8_ok: c_int = 0;
+    if unsafe { ob_rstring_info(v, &raw mut ptr, &raw mut len, &raw mut utf8_ok) } == 0 {
+        return Err(NativeError::Encode("omnibuf: expected String".into()));
+    }
+    if len > 0 && utf8_ok == 0 {
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+        if !is_ascii_simd(bytes) && std::str::from_utf8(bytes).is_err() {
+            return Err(NativeError::Encode("omnibuf: invalid UTF-8 string".into()));
+        }
+    }
+    Ok((ptr, len))
 }
 
 #[inline(always)]
@@ -190,12 +314,7 @@ fn write_string_checked_rev(
     v: VALUE,
     omit_empty: bool,
 ) -> Result<bool, NativeError> {
-    let mut ptr: *const u8 = std::ptr::null();
-    let mut len: usize = 0;
-    let mut utf8_ok: c_int = 0;
-    if unsafe { ob_rstring_info(v, &raw mut ptr, &raw mut len, &raw mut utf8_ok) } == 0 {
-        return Err(NativeError::Encode("omnibuf: expected String".into()));
-    }
+    let (ptr, len) = validate_string_val(v)?;
     if len == 0 {
         if omit_empty {
             return Ok(false);
@@ -203,34 +322,15 @@ fn write_string_checked_rev(
         out.write_varint(0);
         return Ok(true);
     }
-    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
-    if utf8_ok == 0 && !is_ascii_simd(bytes) && std::str::from_utf8(bytes).is_err() {
-        return Err(NativeError::Encode("omnibuf: invalid UTF-8 string".into()));
+    if len >= LARGE_BLOB_THRESHOLD && out.defer_blob(v, len) {
+        out.write_varint(len as u64);
+        return Ok(true);
     }
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
     out.write_bytes(bytes);
     out.write_varint(len as u64);
     gc_guard(v);
     Ok(true)
-}
-
-#[inline(always)]
-fn append_string_utf8_checked(dst: &mut Vec<u8>, v: VALUE) -> Result<(usize, usize), NativeError> {
-    let mut ptr: *const u8 = std::ptr::null();
-    let mut len: usize = 0;
-    let mut utf8_ok: c_int = 0;
-    if unsafe { ob_rstring_info(v, &raw mut ptr, &raw mut len, &raw mut utf8_ok) } == 0 {
-        return Err(NativeError::Encode("omnibuf: expected String".into()));
-    }
-    let start = dst.len();
-    if len > 0 {
-        let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
-        if utf8_ok == 0 && !is_ascii_simd(bytes) && std::str::from_utf8(bytes).is_err() {
-            return Err(NativeError::Encode("omnibuf: invalid UTF-8 string".into()));
-        }
-        dst.extend_from_slice(bytes);
-    }
-    gc_guard(v);
-    Ok((start, dst.len()))
 }
 
 #[inline(always)]
@@ -251,6 +351,10 @@ fn write_bytes_checked_rev(
             return Ok(false);
         }
         out.write_varint(0);
+        return Ok(true);
+    }
+    if len >= LARGE_BLOB_THRESHOLD && out.defer_blob(v, len) {
+        out.write_varint(len as u64);
         return Ok(true);
     }
     let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
@@ -366,12 +470,24 @@ fn write_elem_rev(
 }
 
 struct HashCollectCtx {
-    pairs: Vec<(VALUE, VALUE)>,
+    stack: [(VALUE, VALUE); 16],
+    stack_len: usize,
+    heap: Option<Vec<(VALUE, VALUE)>>,
 }
 
 unsafe extern "C" fn collect_hash_cb(key: VALUE, val: VALUE, arg: VALUE) -> c_int {
     let ctx = unsafe { &mut *(arg as *mut HashCollectCtx) };
-    ctx.pairs.push((key, val));
+    if let Some(ref mut vec) = ctx.heap {
+        vec.push((key, val));
+    } else if ctx.stack_len < ctx.stack.len() {
+        ctx.stack[ctx.stack_len] = (key, val);
+        ctx.stack_len += 1;
+    } else {
+        let mut vec = Vec::with_capacity(32);
+        vec.extend_from_slice(&ctx.stack);
+        vec.push((key, val));
+        ctx.heap = Some(vec);
+    }
     ST_CONTINUE
 }
 
@@ -491,6 +607,7 @@ fn write_scalar_field_rev(
     Ok(())
 }
 
+#[inline(always)]
 fn write_field_rev(
     out: &mut RevBuf<'_>,
     schemas: &[SchemaDef],
@@ -536,16 +653,16 @@ fn write_field_rev(
                     let src = unsafe { std::slice::from_raw_parts(ptr, len) };
                     stack_items[..len].copy_from_slice(src);
                 }
-                gc_guard(val);
                 for &item in stack_items[..len].iter().rev() {
                     write_elem_rev(out, schemas, elem_kind, item, deterministic, depth + 1)?;
                 }
+                gc_guard(val);
             } else {
                 let items: Vec<VALUE> = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
-                gc_guard(val);
                 for &item in items.iter().rev() {
                     write_elem_rev(out, schemas, elem_kind, item, deterministic, depth + 1)?;
                 }
+                gc_guard(val);
             }
             out.write_varint(len as u64);
             out.write_u8(elem_kind.wire_type());
@@ -555,107 +672,150 @@ fn write_field_rev(
             Ok(())
         }
         FieldKind::Map { key, val: val_kind } => {
-            if is_nil(val) {
-                return Ok(());
-            }
-            if unsafe { ob_hash_p(val) } == 0 {
-                return Err(NativeError::Encode("omnibuf: expected Hash".into()));
-            }
-            let size = unsafe { ob_hash_size(val) };
-            if size == 0 && f.omit_empty {
-                return Ok(());
-            }
-            if depth + 1 > MAX_NESTING_DEPTH {
-                return Err(NativeError::Encode(
-                    "omnibuf: container nesting depth exceeded".into(),
-                ));
-            }
-
-            let mut ctx = HashCollectCtx {
-                pairs: Vec::with_capacity(size),
-            };
-            unsafe {
-                ob_hash_foreach(val, collect_hash_cb, (&raw mut ctx) as VALUE);
-            }
-
-            let start = out.written();
-            if deterministic && ctx.pairs.len() > 1 {
-                match key {
-                    ScalarKind::String => {
-                        let mut key_arena: Vec<u8> = Vec::with_capacity(ctx.pairs.len() * 16);
-                        let mut keyed: Vec<(usize, usize, VALUE)> =
-                            Vec::with_capacity(ctx.pairs.len());
-                        for (k, v) in ctx.pairs {
-                            let (ks, ke) = append_string_utf8_checked(&mut key_arena, k)?;
-                            keyed.push((ks, ke, v));
-                        }
-                        keyed
-                            .sort_unstable_by(|a, b| key_arena[a.0..a.1].cmp(&key_arena[b.0..b.1]));
-                        for (ks, ke, v) in keyed.into_iter().rev() {
-                            write_elem_rev(out, schemas, val_kind, v, deterministic, depth + 1)?;
-                            let k_bytes = &key_arena[ks..ke];
-                            out.write_bytes(k_bytes);
-                            out.write_varint(k_bytes.len() as u64);
-                        }
-                    }
-                    ScalarKind::Uint32
-                    | ScalarKind::Uint64
-                    | ScalarKind::Fixed32
-                    | ScalarKind::Fixed64 => {
-                        let mut keyed: Vec<(u64, VALUE, VALUE)> =
-                            Vec::with_capacity(ctx.pairs.len());
-                        for (k, v) in ctx.pairs {
-                            keyed.push((read_u64_checked(k)?, k, v));
-                        }
-                        keyed.sort_unstable_by_key(|e| e.0);
-                        for (_, k, v) in keyed.into_iter().rev() {
-                            write_elem_rev(out, schemas, val_kind, v, deterministic, depth + 1)?;
-                            write_scalar_payload_rev(out, key, k)?;
-                        }
-                    }
-                    ScalarKind::Sint32
-                    | ScalarKind::Sint64
-                    | ScalarKind::Sfixed32
-                    | ScalarKind::Sfixed64 => {
-                        let mut keyed: Vec<(i64, VALUE, VALUE)> =
-                            Vec::with_capacity(ctx.pairs.len());
-                        for (k, v) in ctx.pairs {
-                            keyed.push((read_i64_checked(k)?, k, v));
-                        }
-                        keyed.sort_unstable_by_key(|e| e.0);
-                        for (_, k, v) in keyed.into_iter().rev() {
-                            write_elem_rev(out, schemas, val_kind, v, deterministic, depth + 1)?;
-                            write_scalar_payload_rev(out, key, k)?;
-                        }
-                    }
-                    ScalarKind::Bool => {
-                        let mut keyed: Vec<(u8, VALUE)> = Vec::with_capacity(ctx.pairs.len());
-                        for (k, v) in ctx.pairs {
-                            keyed.push((if is_truthy(k) { 1 } else { 0 }, v));
-                        }
-                        keyed.sort_unstable_by_key(|e| e.0);
-                        for (kb, v) in keyed.into_iter().rev() {
-                            write_elem_rev(out, schemas, val_kind, v, deterministic, depth + 1)?;
-                            out.write_u8(kb);
-                        }
-                    }
-                    _ => unreachable!(),
-                }
-            } else {
-                for (k, v) in ctx.pairs.into_iter().rev() {
-                    write_elem_rev(out, schemas, val_kind, v, deterministic, depth + 1)?;
-                    write_scalar_payload_rev(out, key, k)?;
-                }
-            }
-            out.write_varint(size as u64);
-            out.write_u8(val_kind.wire_type());
-            out.write_u8(key.wire_type());
-            let body_len = out.written() - start;
-            out.write_container_len(body_len);
-            out.write_bytes(&f.tag_bytes[..f.tag_len as usize]);
-            Ok(())
+            write_map_field_rev(out, schemas, f, key, val_kind, val, deterministic, depth)
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_map_field_rev(
+    out: &mut RevBuf<'_>,
+    schemas: &[SchemaDef],
+    f: &FieldDef,
+    key: ScalarKind,
+    val_kind: ElemKind,
+    val: VALUE,
+    deterministic: bool,
+    depth: usize,
+) -> Result<(), NativeError> {
+    if is_nil(val) {
+        return Ok(());
+    }
+    if unsafe { ob_hash_p(val) } == 0 {
+        return Err(NativeError::Encode("omnibuf: expected Hash".into()));
+    }
+    let size = unsafe { ob_hash_size(val) };
+    if size == 0 && f.omit_empty {
+        return Ok(());
+    }
+    if depth + 1 > MAX_NESTING_DEPTH {
+        return Err(NativeError::Encode(
+            "omnibuf: container nesting depth exceeded".into(),
+        ));
+    }
+
+    let mut ctx = HashCollectCtx {
+        stack: [(0, 0); 16],
+        stack_len: 0,
+        heap: if size > 16 {
+            Some(Vec::with_capacity(size))
+        } else {
+            None
+        },
+    };
+    unsafe {
+        ob_hash_foreach(val, collect_hash_cb, (&raw mut ctx) as VALUE);
+    }
+
+    let pairs: &mut [(VALUE, VALUE)] = match ctx.heap {
+        Some(ref mut v) => v.as_mut_slice(),
+        None => &mut ctx.stack[..ctx.stack_len],
+    };
+
+    let start = out.written();
+    if deterministic && pairs.len() > 1 {
+        match key {
+            ScalarKind::String => {
+                for &(k, _) in pairs.iter() {
+                    validate_string_val(k)?;
+                }
+                pairs
+                    .sort_unstable_by(|a, b| unsafe { rstring_bytes(a.0).cmp(rstring_bytes(b.0)) });
+                for &(k, v) in pairs.iter().rev() {
+                    write_elem_rev(out, schemas, val_kind, v, deterministic, depth + 1)?;
+                    let k_bytes = unsafe { rstring_bytes(k) };
+                    if k_bytes.len() >= LARGE_BLOB_THRESHOLD && out.defer_blob(k, k_bytes.len()) {
+                        out.write_varint(k_bytes.len() as u64);
+                    } else {
+                        out.write_bytes(k_bytes);
+                        out.write_varint(k_bytes.len() as u64);
+                    }
+                }
+            }
+            ScalarKind::Uint32 | ScalarKind::Uint64 | ScalarKind::Fixed32 | ScalarKind::Fixed64 => {
+                if pairs.len() <= 16 {
+                    let mut keyed = [(0u64, 0usize, 0usize); 16];
+                    for (i, &(k, v)) in pairs.iter().enumerate() {
+                        keyed[i] = (read_u64_checked(k)?, k, v);
+                    }
+                    let slice = &mut keyed[..pairs.len()];
+                    slice.sort_unstable_by_key(|e| e.0);
+                    for &(_, k, v) in slice.iter().rev() {
+                        write_elem_rev(out, schemas, val_kind, v, deterministic, depth + 1)?;
+                        write_scalar_payload_rev(out, key, k)?;
+                    }
+                } else {
+                    let mut keyed: Vec<(u64, VALUE, VALUE)> = Vec::with_capacity(pairs.len());
+                    for &(k, v) in pairs.iter() {
+                        keyed.push((read_u64_checked(k)?, k, v));
+                    }
+                    keyed.sort_unstable_by_key(|e| e.0);
+                    for (_, k, v) in keyed.into_iter().rev() {
+                        write_elem_rev(out, schemas, val_kind, v, deterministic, depth + 1)?;
+                        write_scalar_payload_rev(out, key, k)?;
+                    }
+                }
+            }
+            ScalarKind::Sint32
+            | ScalarKind::Sint64
+            | ScalarKind::Sfixed32
+            | ScalarKind::Sfixed64 => {
+                if pairs.len() <= 16 {
+                    let mut keyed = [(0i64, 0usize, 0usize); 16];
+                    for (i, &(k, v)) in pairs.iter().enumerate() {
+                        keyed[i] = (read_i64_checked(k)?, k, v);
+                    }
+                    let slice = &mut keyed[..pairs.len()];
+                    slice.sort_unstable_by_key(|e| e.0);
+                    for &(_, k, v) in slice.iter().rev() {
+                        write_elem_rev(out, schemas, val_kind, v, deterministic, depth + 1)?;
+                        write_scalar_payload_rev(out, key, k)?;
+                    }
+                } else {
+                    let mut keyed: Vec<(i64, VALUE, VALUE)> = Vec::with_capacity(pairs.len());
+                    for &(k, v) in pairs.iter() {
+                        keyed.push((read_i64_checked(k)?, k, v));
+                    }
+                    keyed.sort_unstable_by_key(|e| e.0);
+                    for (_, k, v) in keyed.into_iter().rev() {
+                        write_elem_rev(out, schemas, val_kind, v, deterministic, depth + 1)?;
+                        write_scalar_payload_rev(out, key, k)?;
+                    }
+                }
+            }
+            ScalarKind::Bool => {
+                pairs.sort_unstable_by_key(|&(k, _)| u8::from(is_truthy(k)));
+                for &(k, v) in pairs.iter().rev() {
+                    write_elem_rev(out, schemas, val_kind, v, deterministic, depth + 1)?;
+                    out.write_u8(u8::from(is_truthy(k)));
+                }
+            }
+            _ => unreachable!(),
+        }
+    } else {
+        for &(k, v) in pairs.iter().rev() {
+            write_elem_rev(out, schemas, val_kind, v, deterministic, depth + 1)?;
+            write_scalar_payload_rev(out, key, k)?;
+        }
+    }
+    gc_guard(val);
+    out.write_varint(size as u64);
+    out.write_u8(val_kind.wire_type());
+    out.write_u8(key.wire_type());
+    let body_len = out.written() - start;
+    out.write_container_len(body_len);
+    out.write_bytes(&f.tag_bytes[..f.tag_len as usize]);
+    Ok(())
 }
 
 fn encode_object_rev(
@@ -674,45 +834,59 @@ fn encode_object_rev(
     let schema = schemas
         .get(schema_id)
         .ok_or_else(|| NativeError::Encode("omnibuf: invalid schema_id".into()))?;
-    if unsafe { ob_obj_class(obj) } != schema.klass
-        && unsafe { ob_obj_is_kind_of(obj, schema.klass) } == 0
+
+    let mut obj_schema_id: usize = usize::MAX;
+    let mut slots_ptr: *const VALUE = std::ptr::null();
+    let mut cap: u32 = 0;
+    if unsafe {
+        ob_msg_inspect(
+            obj,
+            &raw mut obj_schema_id,
+            &raw mut slots_ptr,
+            &raw mut cap,
+        )
+    } == 0
     {
         return Err(NativeError::Encode(
             "omnibuf: unexpected submessage class".into(),
         ));
     }
+    if obj_schema_id != schema_id {
+        let obj_klass = unsafe { ob_obj_class(obj) };
+        if obj_klass == schema.klass {
+            unsafe { ob_msg_set_schema_id(obj, schema_id) };
+        } else if unsafe { ob_obj_is_kind_of(obj, schema.klass) } == 0 {
+            return Err(NativeError::Encode(
+                "omnibuf: unexpected submessage class".into(),
+            ));
+        }
+    }
 
-    let oneof_cases = if schema.has_oneofs {
-        let h = unsafe { ob_ivar_get(obj, schema.oneof_cases_ivar) };
+    let qnil = fast_qnil();
+    let cap_usize = cap as usize;
+
+    if !schema.has_oneofs {
+        for f in schema.fields.iter().rev() {
+            let slot = f.slot_idx as usize;
+            let val = if slot < cap_usize {
+                unsafe { *slots_ptr.add(slot) }
+            } else {
+                qnil
+            };
+            write_field_rev(out, schemas, f, val, deterministic, depth)?;
+        }
+        gc_guard(obj);
+        return Ok(());
+    }
+
+    let oneof_cases = {
+        let h = unsafe { ob_msg_get_oneof_cases(obj) };
         if unsafe { ob_hash_p(h) } != 0 {
             Some(h)
         } else {
             None
         }
-    } else {
-        None
     };
-
-    let n = schema.fields.len();
-    if n <= 32 && !schema.has_oneofs {
-        // Batch-read all ivars in a single C shim call to avoid per-field FFI crossings.
-        let mut vals = [0usize; 32];
-        unsafe {
-            ob_read_ivars(obj, schema.ivar_ids.as_ptr(), vals.as_mut_ptr(), n);
-        }
-        for i in (0..n).rev() {
-            write_field_rev(
-                out,
-                schemas,
-                &schema.fields[i],
-                vals[i],
-                deterministic,
-                depth,
-            )?;
-        }
-        gc_guard(obj);
-        return Ok(());
-    }
 
     for f in schema.fields.iter().rev() {
         if let Some(group_sym) = f.oneof_sym {
@@ -724,7 +898,12 @@ fn encode_object_rev(
                 continue;
             }
         }
-        let val = unsafe { ob_ivar_get(obj, f.ivar_id) };
+        let slot = f.slot_idx as usize;
+        let val = if slot < cap_usize {
+            unsafe { *slots_ptr.add(slot) }
+        } else {
+            qnil
+        };
         write_field_rev(out, schemas, f, val, deterministic, depth)?;
     }
 
@@ -742,9 +921,7 @@ pub fn encode_with_schema(
         with_schemas(|schemas| {
             encode_object_rev(&mut out, schemas, schema_id, obj, deterministic, 0)
         })?;
-        let str_val = make_bin_str(out.as_slice());
-        gc_guard(obj);
-        Ok(str_val)
+        Ok(out.finish_to_bin_str(obj))
     })
 }
 
@@ -770,24 +947,33 @@ pub fn encode_submsg_field(
         out.write_container_len(body_len);
         let tag = ((field_num as u64) << 4) | u64::from(WIRE_SUB_MSG);
         out.write_varint(tag);
-        let str_val = make_bin_str(out.as_slice());
-        gc_guard(obj);
-        Ok(str_val)
+        Ok(out.finish_to_bin_str(obj))
     })
 }
 
-/// Encodes `[tag(field_num, WireUint)][varint(val)]` directly in Rust.
-pub fn encode_uint64_field(field_num: i64, val: u64) -> Result<VALUE, NativeError> {
+/// Encodes `[tag(field_num, WireUint)][varint(val)]` into a caller-provided stack buffer.
+#[inline(always)]
+pub fn encode_uint64_field_into(
+    field_num: i64,
+    val: u64,
+    dst: &mut [u8; 24],
+) -> Result<usize, NativeError> {
     if field_num <= 0 || field_num > MAX_FIELD_NUMBER as i64 {
         return Err(NativeError::Encode(
             "omnibuf: field number out of valid range".into(),
         ));
     }
-    let mut tmp = [0u8; 20];
     let mut len = 0usize;
     let tag = ((field_num as u64) << 4) | u64::from(omnibuf_core::wire::WIRE_UINT);
-    len += write_varint_into(&mut tmp[len..], tag);
-    len += write_varint_into(&mut tmp[len..], val);
+    len += write_varint_into(&mut dst[len..], tag);
+    len += write_varint_into(&mut dst[len..], val);
+    Ok(len)
+}
+
+/// Encodes `[tag(field_num, WireUint)][varint(val)]` directly in Rust.
+pub fn encode_uint64_field(field_num: i64, val: u64) -> Result<VALUE, NativeError> {
+    let mut tmp = [0u8; 24];
+    let len = encode_uint64_field_into(field_num, val, &mut tmp)?;
     Ok(make_bin_str(&tmp[..len]))
 }
 

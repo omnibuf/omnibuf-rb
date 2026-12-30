@@ -54,7 +54,7 @@ updated_wire = view.marshal
 - **Opaque Packet Views (`lib/omnibuf/opaque.rb`)**: Zero-decode header-hop field lookups, nested submessage hopping (`opaque_submessage`), and in-place field splicing (`splice_field`, `delete_field`, `marshal`).
 - **Blind Inspection (`lib/omnibuf/blind.rb`)**: `OmniBuf.decode_blind` and `OmniBuf.decode_blind_json` with full `Field #0` merging (including trailing metadata blocks) and deterministic UTF-8 byte-order JSON output.
 - **`google-protobuf` Interop (`lib/omnibuf/proto_codec.rb`)**: Reflection-cached codec serializing `Google::Protobuf::MessageExts` classes, including Protobuf Editions 2023, 2024, and 2026.
-- **Optional Rust Native Extension (`ext/omnibuf_native/`)**: Compiled Ruby C-API `cdylib` backed by `omnibuf` (Rust) with backward-writing `RevBuf`, NEON/SSE2 SIMD ASCII and bool validation, cached Ruby ivar IDs, zero-copy `Opaque` header hopping, and seamless automatic fallback to pure Ruby (`OmniBuf.native?`).
+- **Optional Rust Native Extension (`ext/omnibuf_native/`)**: Compiled Ruby C-API `cdylib` backed by `omnibuf` (Rust) with `TypedData` slot storage, an inlined C fast-path encoder with single-copy large blobs, NEON/SSE2 SIMD ASCII and bool validation, zero-copy `Opaque` header hopping and splicing, and seamless automatic fallback to pure Ruby (`OmniBuf.native?`).
 
 ## Development
 

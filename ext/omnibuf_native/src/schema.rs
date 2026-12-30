@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 use omnibuf_core::wire::{
@@ -9,9 +9,9 @@ use omnibuf_core::wire::{
 
 use crate::NativeError;
 use crate::ruby_ffi::{
-    ID, VALUE, fast_try_num2i64, gc_guard, intern_str, ob_array_p, ob_gc_register_mark_object,
-    ob_hash_lookup, ob_hash_p, ob_id2sym, ob_nil_p, ob_string_p, ob_symbol_p, ob_test,
-    rarray_slice, rstring_bytes,
+    ObCField, VALUE, fast_try_num2i64, gc_guard, intern_str, ob_array_p, ob_c_schema_register,
+    ob_gc_register_mark_object, ob_hash_lookup, ob_hash_p, ob_id2sym, ob_nil_p, ob_string_p,
+    ob_symbol_p, ob_test, rarray_slice, rstring_bytes,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,6 +65,25 @@ impl ScalarKind {
             Self::Float64 => WIRE_FLOAT64,
             Self::String => WIRE_STRING,
             Self::Bytes => WIRE_BYTES,
+        }
+    }
+
+    #[inline(always)]
+    pub fn to_c_kind(self) -> u8 {
+        match self {
+            Self::Uint32 => 0,
+            Self::Uint64 => 1,
+            Self::Sint32 => 2,
+            Self::Sint64 => 3,
+            Self::Bool => 4,
+            Self::Fixed32 => 5,
+            Self::Fixed64 => 6,
+            Self::Sfixed32 => 7,
+            Self::Sfixed64 => 8,
+            Self::Float32 => 9,
+            Self::Float64 => 10,
+            Self::String => 11,
+            Self::Bytes => 12,
         }
     }
 
@@ -123,7 +142,7 @@ impl FieldKind {
 
 #[derive(Clone, Debug)]
 pub struct FieldDef {
-    pub ivar_id: ID,
+    pub slot_idx: u32,
     pub attr_sym: VALUE,
     pub oneof_sym: Option<VALUE>,
     pub kind: FieldKind,
@@ -137,12 +156,11 @@ pub struct FieldDef {
 #[derive(Clone, Debug)]
 pub struct SchemaDef {
     pub klass: VALUE,
+    pub slot_count: u32,
     pub fields: Vec<FieldDef>,
-    pub ivar_ids: Vec<ID>,
     pub fast_lookup: [u16; 64],
     pub overflow_lookup: HashMap<u32, usize>,
     pub has_oneofs: bool,
-    pub oneof_cases_ivar: ID,
     pub oneof_groups: HashMap<VALUE, Vec<usize>>,
 }
 
@@ -164,7 +182,10 @@ impl SchemaDef {
 
 thread_local! {
     static SCHEMAS: RefCell<Vec<SchemaDef>> = const { RefCell::new(Vec::new()) };
-    static CLASS_TO_SCHEMA: RefCell<HashMap<VALUE, usize>> = RefCell::new(HashMap::new());
+    static CLASS_TO_SCHEMA: RefCell<Vec<(VALUE, usize)>> = const { RefCell::new(Vec::new()) };
+    static LAST_SCHEMA: Cell<(VALUE, usize)> = const { Cell::new((0, usize::MAX)) };
+    static CLASS_SLOTS: RefCell<Vec<(VALUE, u32)>> = const { RefCell::new(Vec::new()) };
+    static LAST_SLOT_COUNT: Cell<(VALUE, u32)> = const { Cell::new((0, 0)) };
 }
 
 #[inline(always)]
@@ -174,7 +195,51 @@ pub fn with_schemas<R>(f: impl FnOnce(&[SchemaDef]) -> R) -> R {
 
 #[inline(always)]
 pub fn lookup_schema_by_class(klass: VALUE) -> Option<usize> {
-    CLASS_TO_SCHEMA.with(|cell| cell.borrow().get(&klass).copied())
+    let (cached_k, cached_id) = LAST_SCHEMA.with(Cell::get);
+    if cached_k == klass && cached_id != usize::MAX {
+        return Some(cached_id);
+    }
+    let found = CLASS_TO_SCHEMA.with(|cell| {
+        cell.borrow()
+            .iter()
+            .find_map(|&(k, id)| if k == klass { Some(id) } else { None })
+    });
+    if let Some(id) = found {
+        LAST_SCHEMA.with(|c| c.set((klass, id)));
+    }
+    found
+}
+
+pub fn set_class_slot_count(klass: VALUE, slot_count: u32) {
+    unsafe { ob_gc_register_mark_object(klass) };
+    CLASS_SLOTS.with(|cell| {
+        let mut list = cell.borrow_mut();
+        if let Some(entry) = list.iter_mut().find(|(k, _)| *k == klass) {
+            entry.1 = slot_count;
+        } else {
+            list.push((klass, slot_count));
+        }
+    });
+    LAST_SLOT_COUNT.with(|c| c.set((klass, slot_count)));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ob_rust_class_slot_count(klass: VALUE) -> u32 {
+    let (cached_k, cached_n) = LAST_SLOT_COUNT.with(Cell::get);
+    if cached_k == klass && cached_k != 0 {
+        return cached_n;
+    }
+    let found = CLASS_SLOTS.with(|cell| {
+        cell.borrow()
+            .iter()
+            .find_map(|&(k, n)| if k == klass { Some(n) } else { None })
+    });
+    if let Some(n) = found {
+        LAST_SLOT_COUNT.with(|c| c.set((klass, n)));
+        n
+    } else {
+        0
+    }
 }
 
 fn precompute_tag(number: u32, wt: u8) -> ([u8; 9], u8) {
@@ -187,26 +252,28 @@ fn precompute_tag(number: u32, wt: u8) -> ([u8; 9], u8) {
 }
 
 pub fn reserve_schema(klass: VALUE) -> usize {
+    if let Some(existing_id) = lookup_schema_by_class(klass) {
+        return existing_id;
+    }
     unsafe { ob_gc_register_mark_object(klass) };
-    let oneof_cases_ivar = intern_str("@omnibuf_oneof_cases");
     let id = SCHEMAS.with(|cell| {
         let mut list = cell.borrow_mut();
         let id = list.len();
         list.push(SchemaDef {
             klass,
+            slot_count: 0,
             fields: Vec::new(),
-            ivar_ids: Vec::new(),
             fast_lookup: [u16::MAX; 64],
             overflow_lookup: HashMap::new(),
             has_oneofs: false,
-            oneof_cases_ivar,
             oneof_groups: HashMap::new(),
         });
         id
     });
     CLASS_TO_SCHEMA.with(|cell| {
-        cell.borrow_mut().insert(klass, id);
+        cell.borrow_mut().push((klass, id));
     });
+    LAST_SCHEMA.with(|c| c.set((klass, id)));
     id
 }
 
@@ -251,6 +318,7 @@ pub fn define_schema_fields(schema_id: usize, fields_ary: VALUE) -> Result<(), N
 
     let k_number = unsafe { ob_id2sym(intern_str("number")) };
     let k_attr = unsafe { ob_id2sym(intern_str("attr")) };
+    let k_slot = unsafe { ob_id2sym(intern_str("slot")) };
     let k_kind = unsafe { ob_id2sym(intern_str("kind")) };
     let k_omit = unsafe { ob_id2sym(intern_str("omit_empty")) };
     let k_elem = unsafe { ob_id2sym(intern_str("elem_kind")) };
@@ -271,8 +339,9 @@ pub fn define_schema_fields(schema_id: usize, fields_ary: VALUE) -> Result<(), N
     let mut overflow_lookup = HashMap::new();
     let mut has_oneofs = false;
     let mut oneof_groups: HashMap<VALUE, Vec<usize>> = HashMap::new();
+    let mut max_slot_plus_one: u32 = 0;
 
-    for &row in &rows {
+    for (row_idx, &row) in rows.iter().enumerate() {
         if unsafe { ob_hash_p(row) } == 0 {
             return Err(NativeError::Encode(
                 "omnibuf: field spec entry must be a Hash".into(),
@@ -293,8 +362,21 @@ pub fn define_schema_fields(schema_id: usize, fields_ary: VALUE) -> Result<(), N
 
         let attr_str = hash_get_str(row, k_attr)
             .ok_or_else(|| NativeError::Encode("omnibuf: field spec missing 'attr'".into()))?;
-        let ivar_id = intern_str(&format!("@{attr_str}"));
         let attr_sym = unsafe { ob_id2sym(intern_str(&attr_str)) };
+
+        let slot_val = unsafe { ob_hash_lookup(row, k_slot) };
+        let slot_idx: u32 = if unsafe { ob_nil_p(slot_val) } == 0 {
+            let Some(sv) = fast_try_num2i64(slot_val) else {
+                return Err(NativeError::Encode(
+                    "omnibuf: field slot must be an Integer".into(),
+                ));
+            };
+            u32::try_from(sv)
+                .map_err(|_| NativeError::Encode("omnibuf: invalid field slot".into()))?
+        } else {
+            row_idx as u32
+        };
+        max_slot_plus_one = max_slot_plus_one.max(slot_idx + 1);
 
         let kind_str = hash_get_str(row, k_kind)
             .ok_or_else(|| NativeError::Encode("omnibuf: field spec missing 'kind'".into()))?;
@@ -385,7 +467,7 @@ pub fn define_schema_fields(schema_id: usize, fields_ary: VALUE) -> Result<(), N
         }
 
         fields.push(FieldDef {
-            ivar_id,
+            slot_idx,
             attr_sym,
             oneof_sym,
             kind,
@@ -397,16 +479,63 @@ pub fn define_schema_fields(schema_id: usize, fields_ary: VALUE) -> Result<(), N
         });
     }
 
-    SCHEMAS.with(|cell| {
+    let mut has_long_tag = max_slot_plus_one > u32::from(u16::MAX);
+    let c_fields: Vec<ObCField> = fields
+        .iter()
+        .map(|f| {
+            if f.tag_len > 2 || f.bool_true_tag_len > 2 {
+                has_long_tag = true;
+            }
+            let (kind, elem_kind, elem_wt, sub_schema_id) = match f.kind {
+                FieldKind::Scalar(s) => (s.to_c_kind(), 0u8, 0u8, u32::MAX),
+                FieldKind::SubMsg(sid) => (13u8, 0u8, 0u8, sid as u32),
+                FieldKind::Array(ElemKind::Scalar(s)) => {
+                    (14u8, s.to_c_kind(), s.wire_type(), u32::MAX)
+                }
+                FieldKind::Array(ElemKind::SubMsg(sid)) => (14u8, 13u8, WIRE_SUB_MSG, sid as u32),
+                FieldKind::Map { .. } => (15u8, 0u8, 0u8, u32::MAX),
+            };
+            let tag_u16 = u16::from_le_bytes([f.tag_bytes[0], f.tag_bytes[1]]);
+            let bool_true_tag_u16 =
+                u16::from_le_bytes([f.bool_true_tag_bytes[0], f.bool_true_tag_bytes[1]]);
+            ObCField {
+                slot_idx: f.slot_idx as u16,
+                kind,
+                elem_kind,
+                elem_wt,
+                omit_empty: u8::from(f.omit_empty),
+                tag_len: f.tag_len,
+                bool_true_tag_len: f.bool_true_tag_len,
+                tag_u16,
+                bool_true_tag_u16,
+                sub_schema_id,
+            }
+        })
+        .collect();
+
+    let schema_klass = SCHEMAS.with(|cell| {
         let mut list = cell.borrow_mut();
         let def = &mut list[schema_id];
-        def.ivar_ids = fields.iter().map(|f| f.ivar_id).collect();
+        def.slot_count = max_slot_plus_one;
         def.fields = fields;
         def.fast_lookup = fast_lookup;
         def.overflow_lookup = overflow_lookup;
         def.has_oneofs = has_oneofs;
         def.oneof_groups = oneof_groups;
+        def.klass
     });
+
+    unsafe {
+        ob_c_schema_register(
+            schema_id,
+            schema_klass,
+            u8::from(has_oneofs),
+            u8::from(has_long_tag),
+            max_slot_plus_one,
+            c_fields.as_ptr(),
+            c_fields.len() as u32,
+        );
+    }
 
     Ok(())
 }

@@ -7,16 +7,24 @@ mod schema;
 mod simd;
 
 use std::cell::RefCell;
-use std::ffi::{c_int, c_void};
+use std::ffi::{CString, c_int, c_void};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use omnibuf_core::wire::MAX_NESTING_DEPTH;
 use ruby_ffi::{
-    ID, RB_PASS_KEYWORDS, VALUE, fast_try_num2i64, gc_guard, intern_cstr, ob_const_get,
-    ob_define_method, ob_define_module, ob_define_module_under, ob_define_singleton_method,
-    ob_funcallv, ob_funcallv_kw, ob_gc_register_mark_object, ob_hash_lookup, ob_hash_p,
-    ob_ivar_get, ob_keyword_given_p, ob_nil_p, ob_obj_class, ob_qnil, ob_raise, ob_string_p,
-    ob_test, ob_try_num2u64, ob_u64_to_num, rstring_bytes,
+    ID, RB_PASS_KEYWORDS, VALUE, fast_qfalse, fast_qnil, fast_qtrue, fast_try_num2i64,
+    fast_try_num2u64, gc_guard, intern_cstr, is_nil, ob_c_fast_msg_to_omnibuf,
+    ob_c_try_encode_submsg_field, ob_const_get, ob_define_method, ob_define_module,
+    ob_define_module_under, ob_define_msg_alloc_func, ob_define_opaque_alloc_func,
+    ob_define_singleton_method, ob_define_slot_getter, ob_define_slot_setter, ob_funcallv,
+    ob_funcallv_kw, ob_gc_register_mark_object, ob_hash_lookup, ob_hash_p, ob_id2sym,
+    ob_keyword_given_p, ob_msg_get_oneof_cases, ob_msg_get_slot, ob_msg_initialize_copy,
+    ob_msg_inspect, ob_msg_set_oneof_cases, ob_msg_set_schema_id, ob_msg_set_slot, ob_nil_p,
+    ob_obj_class, ob_opaque_buf_getter, ob_opaque_end_pos_getter, ob_opaque_has_inline_rep,
+    ob_opaque_init, ob_opaque_initialize_copy, ob_opaque_inspect, ob_opaque_reps_hash,
+    ob_opaque_set_rep_inline, ob_opaque_set_rep_str, ob_opaque_start_pos_getter, ob_qnil, ob_raise,
+    ob_rstring_is_binary, ob_rstring_len, ob_set_native_enabled, ob_string_p, ob_test,
+    ob_try_num2u64, ob_u64_to_num, rstring_bytes,
 };
 
 const DEFAULT_MAX_ELEMENTS: usize = 1_048_576;
@@ -49,17 +57,19 @@ static DECODE_ERR_CLASS: AtomicUsize = AtomicUsize::new(0);
 static ENCODE_ERR_CLASS: AtomicUsize = AtomicUsize::new(0);
 static OPAQUE_CLASS: AtomicUsize = AtomicUsize::new(0);
 
-static IVAR_BUF: AtomicUsize = AtomicUsize::new(0);
-static IVAR_START: AtomicUsize = AtomicUsize::new(0);
-static IVAR_END: AtomicUsize = AtomicUsize::new(0);
-static IVAR_REPS: AtomicUsize = AtomicUsize::new(0);
+static SYM_UINT64: AtomicUsize = AtomicUsize::new(0);
+static SYM_UINT32: AtomicUsize = AtomicUsize::new(0);
+static SYM_MESSAGE: AtomicUsize = AtomicUsize::new(0);
+static SYM_SUBMSG: AtomicUsize = AtomicUsize::new(0);
 
+static MID_B: AtomicUsize = AtomicUsize::new(0);
 static MID_TO_OMNIBUF_RUBY: AtomicUsize = AtomicUsize::new(0);
 static MID_UNMARSHAL_RUBY: AtomicUsize = AtomicUsize::new(0);
 static MID_OPAQUE_SUBMSG_RUBY: AtomicUsize = AtomicUsize::new(0);
 static MID_OPAQUE_GET_STRING_RUBY: AtomicUsize = AtomicUsize::new(0);
 static MID_OPAQUE_GET_UINT64_RUBY: AtomicUsize = AtomicUsize::new(0);
 static MID_OPAQUE_GET_SUBMSG_RUBY: AtomicUsize = AtomicUsize::new(0);
+static MID_OPAQUE_SPLICE_FIELD_RUBY: AtomicUsize = AtomicUsize::new(0);
 static MID_OPAQUE_MARSHAL_RUBY: AtomicUsize = AtomicUsize::new(0);
 
 /// Raises a Ruby exception without leaking Rust heap allocations across Ruby's longjmp.
@@ -113,8 +123,8 @@ fn require_usize_encode(v: VALUE, msg: &str) -> Result<usize, NativeError> {
     usize::try_from(n).map_err(|_| NativeError::Encode(msg.into()))
 }
 
-/// Copies a Ruby String into a bounded thread-local Rust scratch buffer before running `f`,
-/// ensuring no borrowed pointer into Ruby's RSTRING_PTR survives across GC or compaction.
+/// Copies a Ruby String into a stack buffer (for <=2 KiB) or bounded thread-local scratch buffer
+/// before running `f`, ensuring no borrowed pointer into RSTRING_PTR survives across GC/compaction.
 #[inline(always)]
 fn with_copied_string<R>(
     v: VALUE,
@@ -123,15 +133,27 @@ fn with_copied_string<R>(
     if unsafe { ob_string_p(v) } == 0 {
         return Err(NativeError::Decode("omnibuf: expected String".into()));
     }
+    let src = unsafe { rstring_bytes(v) };
+    let len = src.len();
+    if len <= 2048 {
+        let mut stack_buf = std::mem::MaybeUninit::<[u8; 2048]>::uninit();
+        let dst = stack_buf.as_mut_ptr().cast::<u8>();
+        if len > 0 {
+            unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst, len) };
+        }
+        gc_guard(v);
+        let slice = unsafe { std::slice::from_raw_parts(dst, len) };
+        return f(slice);
+    }
     DECODE_INPUT_BUF.with(|cell| {
         if let Ok(mut buf) = cell.try_borrow_mut() {
             let guard = InputBufGuard { buf: &mut buf };
             guard.buf.clear();
-            guard.buf.extend_from_slice(unsafe { rstring_bytes(v) });
+            guard.buf.extend_from_slice(src);
             gc_guard(v);
             f(guard.buf.as_slice())
         } else {
-            let owned = unsafe { rstring_bytes(v) }.to_vec();
+            let owned = src.to_vec();
             gc_guard(v);
             f(&owned)
         }
@@ -183,35 +205,47 @@ fn with_copied_string_slice<R>(
 }
 
 #[inline(always)]
-fn copy_string_to_vec(v: VALUE) -> Result<Vec<u8>, NativeError> {
-    if unsafe { ob_string_p(v) } == 0 {
-        return Err(NativeError::Decode("omnibuf: expected String".into()));
-    }
-    let out = unsafe { rstring_bytes(v) }.to_vec();
-    gc_guard(v);
-    Ok(out)
-}
-
-#[inline(always)]
-fn opaque_has_replacement(reps: VALUE, field_num_v: VALUE) -> bool {
-    if unsafe { ob_nil_p(reps) } != 0 {
+fn opaque_has_rep(recv: VALUE, overflow: VALUE, inline_count: u8, field_num_v: VALUE) -> bool {
+    if inline_count > 0 {
+        if let Some(fnum) = fast_try_num2u64(field_num_v) {
+            return unsafe { ob_opaque_has_inline_rep(recv, fnum) } != 0;
+        }
         return false;
     }
-    if unsafe { ob_hash_p(reps) } == 0 {
+    if unsafe { ob_nil_p(overflow) } != 0 || unsafe { ob_hash_p(overflow) } == 0 {
         return false;
     }
-    unsafe { ob_nil_p(ob_hash_lookup(reps, field_num_v)) == 0 }
+    unsafe { ob_nil_p(ob_hash_lookup(overflow, field_num_v)) == 0 }
 }
 
 // ============================================================================
 // Direct C-API Fast-Path Instance / Class Methods
 // ============================================================================
 
-unsafe extern "C" fn rb_fast_msg_to_omnibuf(argc: c_int, argv: *const VALUE, recv: VALUE) -> VALUE {
+/// Fallback encoder invoked from `ob_c_fast_msg_to_omnibuf` when the C fast path declines.
+///
+/// # Safety
+/// Must be called on the Ruby VM thread with a valid `recv` VALUE and `argv` pointing to
+/// at least `argc` valid Ruby VALUEs.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ob_rust_msg_to_omnibuf_fallback(
+    argc: c_int,
+    argv: *const VALUE,
+    recv: VALUE,
+) -> VALUE {
     if argc == 0 && NATIVE_ENABLED.load(Ordering::Relaxed) {
-        let klass = unsafe { ob_obj_class(recv) };
-        if let Some(schema_id) = schema::lookup_schema_by_class(klass) {
-            return unwrap_or_raise(encode::encode_with_schema(schema_id, recv, true));
+        let mut schema_id: usize = usize::MAX;
+        let mut slots: *const VALUE = std::ptr::null();
+        let mut cap: u32 = 0;
+        if unsafe { ob_msg_inspect(recv, &raw mut schema_id, &raw mut slots, &raw mut cap) } != 0 {
+            if schema_id != usize::MAX {
+                return unwrap_or_raise(encode::encode_with_schema(schema_id, recv, true));
+            }
+            let klass = unsafe { ob_obj_class(recv) };
+            if let Some(id) = schema::lookup_schema_by_class(klass) {
+                unsafe { ob_msg_set_schema_id(recv, id) };
+                return unwrap_or_raise(encode::encode_with_schema(id, recv, true));
+            }
         }
     }
     let kw = if unsafe { ob_keyword_given_p() } != 0 {
@@ -258,40 +292,109 @@ unsafe extern "C" fn rb_fast_msg_unmarshal(argc: c_int, argv: *const VALUE, klas
     }
 }
 
+unsafe extern "C" fn rb_msg_get_slot(recv: VALUE, idx_v: VALUE) -> VALUE {
+    let idx = unwrap_or_raise(
+        require_usize_decode(idx_v, "omnibuf: invalid slot index").map(|n| n as VALUE),
+    );
+    unsafe { ob_msg_get_slot(recv, idx as u32) }
+}
+
+unsafe extern "C" fn rb_msg_set_slot(recv: VALUE, idx_v: VALUE, val: VALUE) -> VALUE {
+    let idx = unwrap_or_raise(
+        require_usize_encode(idx_v, "omnibuf: invalid slot index").map(|n| n as VALUE),
+    );
+    unsafe { ob_msg_set_slot(recv, idx as u32, val) };
+    val
+}
+
+unsafe extern "C" fn rb_msg_get_oneof_cases(recv: VALUE) -> VALUE {
+    unsafe { ob_msg_get_oneof_cases(recv) }
+}
+
+unsafe extern "C" fn rb_msg_set_oneof_cases(recv: VALUE, h: VALUE) -> VALUE {
+    unsafe { ob_msg_set_oneof_cases(recv, h) };
+    h
+}
+
+unsafe extern "C" fn rb_fast_opaque_initialize(
+    argc: c_int,
+    argv: *const VALUE,
+    recv: VALUE,
+) -> VALUE {
+    let res: Result<VALUE, NativeError> = (|| {
+        if !(1..=3).contains(&argc) {
+            return Err(NativeError::Decode(
+                "omnibuf: Opaque#initialize expects 1..3 arguments".into(),
+            ));
+        }
+        let mut buf_v = unsafe { *argv };
+        if unsafe { ob_rstring_is_binary(buf_v) } == 0 {
+            buf_v =
+                unsafe { ob_funcallv(buf_v, MID_B.load(Ordering::Relaxed), 0, std::ptr::null()) };
+        }
+        let buf_len = unsafe { ob_rstring_len(buf_v) };
+        let start_pos = if argc >= 2 {
+            require_usize_decode(unsafe { *argv.add(1) }, "omnibuf: invalid start_pos")?
+        } else {
+            0
+        };
+        let end_pos = if argc == 3 && !is_nil(unsafe { *argv.add(2) }) {
+            require_usize_decode(unsafe { *argv.add(2) }, "omnibuf: invalid end_pos")?
+        } else {
+            buf_len
+        };
+        unsafe { ob_opaque_init(recv, buf_v, start_pos, end_pos) };
+        Ok(recv)
+    })();
+    unwrap_or_raise(res)
+}
+
+unsafe extern "C" fn rb_opaque_reps_hash_method(recv: VALUE) -> VALUE {
+    unsafe { ob_opaque_reps_hash(recv) }
+}
+
+unsafe extern "C" fn rb_opaque_set_rep_method(
+    recv: VALUE,
+    field_num_v: VALUE,
+    raw_str: VALUE,
+) -> VALUE {
+    let res = (|| {
+        let fnum = fast_try_num2u64(field_num_v)
+            .ok_or_else(|| NativeError::Decode("omnibuf: invalid field number".into()))?;
+        unsafe { ob_opaque_set_rep_str(recv, fnum, raw_str) };
+        Ok(raw_str)
+    })();
+    unwrap_or_raise(res)
+}
+
 unsafe extern "C" fn rb_fast_opaque_submessage(recv: VALUE, field_num_v: VALUE) -> VALUE {
     if NATIVE_ENABLED.load(Ordering::Relaxed) {
-        let ivar_reps = IVAR_REPS.load(Ordering::Relaxed);
-        let reps = unsafe { ob_ivar_get(recv, ivar_reps) };
-        if !opaque_has_replacement(reps, field_num_v) {
-            let ivar_buf = IVAR_BUF.load(Ordering::Relaxed);
-            let ivar_start = IVAR_START.load(Ordering::Relaxed);
-            let ivar_end = IVAR_END.load(Ordering::Relaxed);
-            let buf_v = unsafe { ob_ivar_get(recv, ivar_buf) };
+        let mut buf_v: VALUE = 0;
+        let mut start: usize = 0;
+        let mut end: usize = 0;
+        let mut overflow: VALUE = 0;
+        let mut inline_count: u8 = 0;
+        if unsafe {
+            ob_opaque_inspect(
+                recv,
+                &raw mut buf_v,
+                &raw mut start,
+                &raw mut end,
+                &raw mut overflow,
+                &raw mut inline_count,
+            )
+        } != 0
+            && !opaque_has_rep(recv, overflow, inline_count, field_num_v)
+        {
             let res = (|| {
-                let start = require_i64_decode(
-                    unsafe { ob_ivar_get(recv, ivar_start) },
-                    "omnibuf: invalid start_pos",
-                )?;
-                let end = require_i64_decode(
-                    unsafe { ob_ivar_get(recv, ivar_end) },
-                    "omnibuf: invalid end_pos",
-                )?;
                 let field_num = require_i64_decode(field_num_v, "omnibuf: invalid field number")?;
-                with_copied_string_slice(buf_v, start, end, |slice, base_offset| {
-                    opaque::opaque_submsg_obj(
-                        OPAQUE_CLASS.load(Ordering::Relaxed),
-                        buf_v,
-                        slice,
-                        base_offset,
-                        field_num,
-                        opaque::OpaqueIvars {
-                            buf: ivar_buf,
-                            start: ivar_start,
-                            end: ivar_end,
-                            reps: ivar_reps,
-                        },
-                    )
-                })
+                opaque::opaque_submsg_obj_direct(
+                    OPAQUE_CLASS.load(Ordering::Relaxed),
+                    buf_v,
+                    start,
+                    end,
+                    field_num,
+                )
             })();
             return unwrap_or_raise(res);
         }
@@ -308,22 +411,26 @@ unsafe extern "C" fn rb_fast_opaque_submessage(recv: VALUE, field_num_v: VALUE) 
 
 unsafe extern "C" fn rb_fast_opaque_get_string(recv: VALUE, field_num_v: VALUE) -> VALUE {
     if NATIVE_ENABLED.load(Ordering::Relaxed) {
-        let reps = unsafe { ob_ivar_get(recv, IVAR_REPS.load(Ordering::Relaxed)) };
-        if !opaque_has_replacement(reps, field_num_v) {
-            let buf_v = unsafe { ob_ivar_get(recv, IVAR_BUF.load(Ordering::Relaxed)) };
+        let mut buf_v: VALUE = 0;
+        let mut start: usize = 0;
+        let mut end: usize = 0;
+        let mut overflow: VALUE = 0;
+        let mut inline_count: u8 = 0;
+        if unsafe {
+            ob_opaque_inspect(
+                recv,
+                &raw mut buf_v,
+                &raw mut start,
+                &raw mut end,
+                &raw mut overflow,
+                &raw mut inline_count,
+            )
+        } != 0
+            && !opaque_has_rep(recv, overflow, inline_count, field_num_v)
+        {
             let res = (|| {
-                let start = require_i64_decode(
-                    unsafe { ob_ivar_get(recv, IVAR_START.load(Ordering::Relaxed)) },
-                    "omnibuf: invalid start_pos",
-                )?;
-                let end = require_i64_decode(
-                    unsafe { ob_ivar_get(recv, IVAR_END.load(Ordering::Relaxed)) },
-                    "omnibuf: invalid end_pos",
-                )?;
                 let field_num = require_i64_decode(field_num_v, "omnibuf: invalid field number")?;
-                with_copied_string_slice(buf_v, start, end, |slice, _| {
-                    opaque::get_string(slice, field_num)
-                })
+                opaque::get_string_direct(buf_v, start, end, field_num)
             })();
             return unwrap_or_raise(res);
         }
@@ -340,22 +447,26 @@ unsafe extern "C" fn rb_fast_opaque_get_string(recv: VALUE, field_num_v: VALUE) 
 
 unsafe extern "C" fn rb_fast_opaque_get_uint64(recv: VALUE, field_num_v: VALUE) -> VALUE {
     if NATIVE_ENABLED.load(Ordering::Relaxed) {
-        let reps = unsafe { ob_ivar_get(recv, IVAR_REPS.load(Ordering::Relaxed)) };
-        if !opaque_has_replacement(reps, field_num_v) {
-            let buf_v = unsafe { ob_ivar_get(recv, IVAR_BUF.load(Ordering::Relaxed)) };
+        let mut buf_v: VALUE = 0;
+        let mut start: usize = 0;
+        let mut end: usize = 0;
+        let mut overflow: VALUE = 0;
+        let mut inline_count: u8 = 0;
+        if unsafe {
+            ob_opaque_inspect(
+                recv,
+                &raw mut buf_v,
+                &raw mut start,
+                &raw mut end,
+                &raw mut overflow,
+                &raw mut inline_count,
+            )
+        } != 0
+            && !opaque_has_rep(recv, overflow, inline_count, field_num_v)
+        {
             let res = (|| {
-                let start = require_i64_decode(
-                    unsafe { ob_ivar_get(recv, IVAR_START.load(Ordering::Relaxed)) },
-                    "omnibuf: invalid start_pos",
-                )?;
-                let end = require_i64_decode(
-                    unsafe { ob_ivar_get(recv, IVAR_END.load(Ordering::Relaxed)) },
-                    "omnibuf: invalid end_pos",
-                )?;
                 let field_num = require_i64_decode(field_num_v, "omnibuf: invalid field number")?;
-                with_copied_string_slice(buf_v, start, end, |slice, _| {
-                    opaque::get_uint64(slice, field_num)
-                })
+                opaque::get_uint64_direct(buf_v, start, end, field_num)
             })();
             return unwrap_or_raise(res);
         }
@@ -376,30 +487,35 @@ unsafe extern "C" fn rb_fast_opaque_get_submessage(
     msg_klass: VALUE,
 ) -> VALUE {
     if NATIVE_ENABLED.load(Ordering::Relaxed) {
-        let reps = unsafe { ob_ivar_get(recv, IVAR_REPS.load(Ordering::Relaxed)) };
-        if !opaque_has_replacement(reps, field_num_v)
+        let mut buf_v: VALUE = 0;
+        let mut start: usize = 0;
+        let mut end: usize = 0;
+        let mut overflow: VALUE = 0;
+        let mut inline_count: u8 = 0;
+        if unsafe {
+            ob_opaque_inspect(
+                recv,
+                &raw mut buf_v,
+                &raw mut start,
+                &raw mut end,
+                &raw mut overflow,
+                &raw mut inline_count,
+            )
+        } != 0
+            && !opaque_has_rep(recv, overflow, inline_count, field_num_v)
             && let Some(schema_id) = schema::lookup_schema_by_class(msg_klass)
         {
-            let buf_v = unsafe { ob_ivar_get(recv, IVAR_BUF.load(Ordering::Relaxed)) };
             let res = (|| {
-                let start = require_i64_decode(
-                    unsafe { ob_ivar_get(recv, IVAR_START.load(Ordering::Relaxed)) },
-                    "omnibuf: invalid start_pos",
-                )?;
-                let end = require_i64_decode(
-                    unsafe { ob_ivar_get(recv, IVAR_END.load(Ordering::Relaxed)) },
-                    "omnibuf: invalid end_pos",
-                )?;
                 let field_num = require_i64_decode(field_num_v, "omnibuf: invalid field number")?;
-                with_copied_string_slice(buf_v, start, end, |slice, _| {
-                    opaque::decode_submsg(
-                        slice,
-                        field_num,
-                        schema_id,
-                        MAX_NESTING_DEPTH,
-                        DEFAULT_MAX_ELEMENTS,
-                    )
-                })
+                opaque::decode_submsg_direct(
+                    buf_v,
+                    start,
+                    end,
+                    field_num,
+                    schema_id,
+                    MAX_NESTING_DEPTH,
+                    DEFAULT_MAX_ELEMENTS,
+                )
             })();
             return unwrap_or_raise(res);
         }
@@ -415,24 +531,120 @@ unsafe extern "C" fn rb_fast_opaque_get_submessage(
     }
 }
 
+unsafe extern "C" fn rb_fast_opaque_splice_field(
+    argc: c_int,
+    argv: *const VALUE,
+    recv: VALUE,
+) -> VALUE {
+    if argc == 3 && unsafe { ob_keyword_given_p() } == 0 && NATIVE_ENABLED.load(Ordering::Relaxed) {
+        let field_num_v = unsafe { *argv };
+        let kind_v = unsafe { *argv.add(1) };
+        let val_v = unsafe { *argv.add(2) };
+
+        if !is_nil(val_v) {
+            let sym_u64 = SYM_UINT64.load(Ordering::Relaxed);
+            let sym_u32 = SYM_UINT32.load(Ordering::Relaxed);
+            if kind_v == sym_u64 || kind_v == sym_u32 {
+                let res = (|| {
+                    let fnum = require_i64_encode(field_num_v, "omnibuf: invalid field number")?;
+                    let mut u = fast_try_num2u64(val_v).ok_or_else(|| {
+                        NativeError::Encode(
+                            "omnibuf: expected non-negative Integer in uint64 range".into(),
+                        )
+                    })?;
+                    if kind_v == sym_u32 {
+                        u &= 0xFFFF_FFFF;
+                    }
+                    let mut tmp = [0u8; 24];
+                    let len = encode::encode_uint64_field_into(fnum, u, &mut tmp)?;
+                    unsafe { ob_opaque_set_rep_inline(recv, fnum as u64, tmp.as_ptr(), len as u8) };
+                    Ok(recv)
+                })();
+                return unwrap_or_raise(res);
+            }
+
+            let sym_msg = SYM_MESSAGE.load(Ordering::Relaxed);
+            let sym_sub = SYM_SUBMSG.load(Ordering::Relaxed);
+            if kind_v == sym_msg || kind_v == sym_sub {
+                let mut schema_id: usize = usize::MAX;
+                let mut slots: *const VALUE = std::ptr::null();
+                let mut cap: u32 = 0;
+                if unsafe {
+                    ob_msg_inspect(val_v, &raw mut schema_id, &raw mut slots, &raw mut cap)
+                } != 0
+                {
+                    if schema_id == usize::MAX {
+                        let klass = unsafe { ob_obj_class(val_v) };
+                        if let Some(id) = schema::lookup_schema_by_class(klass) {
+                            unsafe { ob_msg_set_schema_id(val_v, id) };
+                            schema_id = id;
+                        }
+                    }
+                    if schema_id != usize::MAX {
+                        let res = (|| {
+                            let fnum =
+                                require_i64_encode(field_num_v, "omnibuf: invalid field number")?;
+                            let c_res =
+                                unsafe { ob_c_try_encode_submsg_field(fnum, schema_id, val_v) };
+                            let encoded = if unsafe { ob_string_p(c_res) } != 0 {
+                                c_res
+                            } else {
+                                encode::encode_submsg_field(fnum, schema_id, val_v, true)?
+                            };
+                            unsafe { ob_opaque_set_rep_str(recv, fnum as u64, encoded) };
+                            gc_guard(encoded);
+                            Ok(recv)
+                        })();
+                        return unwrap_or_raise(res);
+                    }
+                }
+            }
+        }
+    }
+    let kw = if unsafe { ob_keyword_given_p() } != 0 {
+        RB_PASS_KEYWORDS
+    } else {
+        0
+    };
+    unsafe {
+        ob_funcallv_kw(
+            recv,
+            MID_OPAQUE_SPLICE_FIELD_RUBY.load(Ordering::Relaxed),
+            argc,
+            argv,
+            kw,
+        )
+    }
+}
+
 unsafe extern "C" fn rb_fast_opaque_marshal(argc: c_int, argv: *const VALUE, recv: VALUE) -> VALUE {
     if argc == 0 && NATIVE_ENABLED.load(Ordering::Relaxed) {
-        let buf_v = unsafe { ob_ivar_get(recv, IVAR_BUF.load(Ordering::Relaxed)) };
-        let reps = unsafe { ob_ivar_get(recv, IVAR_REPS.load(Ordering::Relaxed)) };
-        let res = (|| {
-            let start = require_i64_decode(
-                unsafe { ob_ivar_get(recv, IVAR_START.load(Ordering::Relaxed)) },
-                "omnibuf: invalid start_pos",
-            )?;
-            let end = require_i64_decode(
-                unsafe { ob_ivar_get(recv, IVAR_END.load(Ordering::Relaxed)) },
-                "omnibuf: invalid end_pos",
-            )?;
-            with_copied_string_slice(buf_v, start, end, |slice, _| {
-                opaque::splice(b"", slice, reps)
-            })
-        })();
-        return unwrap_or_raise(res);
+        let mut buf_v: VALUE = 0;
+        let mut start: usize = 0;
+        let mut end: usize = 0;
+        let mut overflow: VALUE = 0;
+        let mut inline_count: u8 = 0;
+        if unsafe {
+            ob_opaque_inspect(
+                recv,
+                &raw mut buf_v,
+                &raw mut start,
+                &raw mut end,
+                &raw mut overflow,
+                &raw mut inline_count,
+            )
+        } != 0
+        {
+            return unwrap_or_raise(opaque::splice_direct(
+                None,
+                buf_v,
+                start,
+                end,
+                recv,
+                inline_count,
+                overflow,
+            ));
+        }
     }
     let kw = if unsafe { ob_keyword_given_p() } != 0 {
         RB_PASS_KEYWORDS
@@ -455,8 +667,64 @@ unsafe extern "C" fn rb_fast_opaque_marshal(argc: c_int, argv: *const VALUE, rec
 // ============================================================================
 
 unsafe extern "C" fn rb_set_enabled(_self: VALUE, enabled_v: VALUE) -> VALUE {
-    NATIVE_ENABLED.store(unsafe { ob_test(enabled_v) } != 0, Ordering::Relaxed);
-    unsafe { ob_qnil() }
+    let en = unsafe { ob_test(enabled_v) } != 0;
+    NATIVE_ENABLED.store(en, Ordering::Relaxed);
+    unsafe { ob_set_native_enabled(c_int::from(en)) };
+    fast_qnil()
+}
+
+unsafe extern "C" fn rb_install_message_allocator(_self: VALUE, klass: VALUE) -> VALUE {
+    unsafe { ob_define_msg_alloc_func(klass) };
+    fast_qnil()
+}
+
+unsafe extern "C" fn rb_set_class_slot_count(_self: VALUE, klass: VALUE, count_v: VALUE) -> VALUE {
+    let res = (|| {
+        let count = require_usize_encode(count_v, "omnibuf: invalid slot count")?;
+        schema::set_class_slot_count(klass, count as u32);
+        Ok(fast_qnil())
+    })();
+    unwrap_or_raise(res)
+}
+
+unsafe extern "C" fn rb_define_slot_getter(
+    _self: VALUE,
+    klass: VALUE,
+    name_v: VALUE,
+    slot_v: VALUE,
+) -> VALUE {
+    let res = (|| {
+        if unsafe { ob_string_p(name_v) } == 0 {
+            return Err(NativeError::Encode("omnibuf: expected String".into()));
+        }
+        let slot = require_usize_encode(slot_v, "omnibuf: invalid slot index")?;
+        let name = CString::new(unsafe { rstring_bytes(name_v) })
+            .map_err(|_| NativeError::Encode("omnibuf: invalid method name".into()))?;
+        gc_guard(name_v);
+        let ok = unsafe { ob_define_slot_getter(klass, name.as_ptr(), slot as u32) };
+        Ok(if ok != 0 { fast_qtrue() } else { fast_qfalse() })
+    })();
+    unwrap_or_raise(res)
+}
+
+unsafe extern "C" fn rb_define_slot_setter(
+    _self: VALUE,
+    klass: VALUE,
+    name_v: VALUE,
+    slot_v: VALUE,
+) -> VALUE {
+    let res = (|| {
+        if unsafe { ob_string_p(name_v) } == 0 {
+            return Err(NativeError::Encode("omnibuf: expected String".into()));
+        }
+        let slot = require_usize_encode(slot_v, "omnibuf: invalid slot index")?;
+        let name = CString::new(unsafe { rstring_bytes(name_v) })
+            .map_err(|_| NativeError::Encode("omnibuf: invalid method name".into()))?;
+        gc_guard(name_v);
+        let ok = unsafe { ob_define_slot_setter(klass, name.as_ptr(), slot as u32) };
+        Ok(if ok != 0 { fast_qtrue() } else { fast_qfalse() })
+    })();
+    unwrap_or_raise(res)
 }
 
 unsafe extern "C" fn rb_reserve_schema(_self: VALUE, klass: VALUE) -> VALUE {
@@ -471,7 +739,7 @@ unsafe extern "C" fn rb_define_schema_fields(
 ) -> VALUE {
     let res = (|| {
         let schema_id = require_usize_encode(schema_id_v, "omnibuf: invalid schema_id")?;
-        schema::define_schema_fields(schema_id, fields_ary).map(|()| unsafe { ob_qnil() })
+        schema::define_schema_fields(schema_id, fields_ary).map(|()| fast_qnil())
     })();
     unwrap_or_raise(res)
 }
@@ -599,29 +867,29 @@ macro_rules! opaque_getter_fn {
             field_num_v: VALUE,
         ) -> VALUE {
             let res = (|| {
-                let start = require_i64_decode(start_v, "omnibuf: invalid start_pos")?;
-                let end = require_i64_decode(end_v, "omnibuf: invalid end_pos")?;
+                let start = require_usize_decode(start_v, "omnibuf: invalid start_pos")?;
+                let end = require_usize_decode(end_v, "omnibuf: invalid end_pos")?;
                 let field_num = require_i64_decode(field_num_v, "omnibuf: invalid field number")?;
-                with_copied_string_slice(raw_v, start, end, |slice, _| $target(slice, field_num))
+                $target(raw_v, start, end, field_num)
             })();
             unwrap_or_raise(res)
         }
     };
 }
 
-opaque_getter_fn!(rb_opaque_get_string, opaque::get_string);
-opaque_getter_fn!(rb_opaque_get_bytes, opaque::get_bytes);
-opaque_getter_fn!(rb_opaque_get_uint64, opaque::get_uint64);
-opaque_getter_fn!(rb_opaque_get_uint32, opaque::get_uint32);
-opaque_getter_fn!(rb_opaque_get_sint64, opaque::get_sint64);
-opaque_getter_fn!(rb_opaque_get_sint32, opaque::get_sint32);
-opaque_getter_fn!(rb_opaque_get_bool, opaque::get_bool);
-opaque_getter_fn!(rb_opaque_get_fixed32, opaque::get_fixed32);
-opaque_getter_fn!(rb_opaque_get_sfixed32, opaque::get_sfixed32);
-opaque_getter_fn!(rb_opaque_get_fixed64, opaque::get_fixed64);
-opaque_getter_fn!(rb_opaque_get_sfixed64, opaque::get_sfixed64);
-opaque_getter_fn!(rb_opaque_get_float32, opaque::get_float32);
-opaque_getter_fn!(rb_opaque_get_float64, opaque::get_float64);
+opaque_getter_fn!(rb_opaque_get_string, opaque::get_string_direct);
+opaque_getter_fn!(rb_opaque_get_bytes, opaque::get_bytes_direct);
+opaque_getter_fn!(rb_opaque_get_uint64, opaque::get_uint64_direct);
+opaque_getter_fn!(rb_opaque_get_uint32, opaque::get_uint32_direct);
+opaque_getter_fn!(rb_opaque_get_sint64, opaque::get_sint64_direct);
+opaque_getter_fn!(rb_opaque_get_sint32, opaque::get_sint32_direct);
+opaque_getter_fn!(rb_opaque_get_bool, opaque::get_bool_direct);
+opaque_getter_fn!(rb_opaque_get_fixed32, opaque::get_fixed32_direct);
+opaque_getter_fn!(rb_opaque_get_sfixed32, opaque::get_sfixed32_direct);
+opaque_getter_fn!(rb_opaque_get_fixed64, opaque::get_fixed64_direct);
+opaque_getter_fn!(rb_opaque_get_sfixed64, opaque::get_sfixed64_direct);
+opaque_getter_fn!(rb_opaque_get_float32, opaque::get_float32_direct);
+opaque_getter_fn!(rb_opaque_get_float64, opaque::get_float64_direct);
 
 unsafe extern "C" fn rb_opaque_locate_submsg(
     _self: VALUE,
@@ -631,12 +899,10 @@ unsafe extern "C" fn rb_opaque_locate_submsg(
     field_num_v: VALUE,
 ) -> VALUE {
     let res = (|| {
-        let start = require_i64_decode(start_v, "omnibuf: invalid start_pos")?;
-        let end = require_i64_decode(end_v, "omnibuf: invalid end_pos")?;
+        let start = require_usize_decode(start_v, "omnibuf: invalid start_pos")?;
+        let end = require_usize_decode(end_v, "omnibuf: invalid end_pos")?;
         let field_num = require_i64_decode(field_num_v, "omnibuf: invalid field number")?;
-        with_copied_string_slice(raw_v, start, end, |slice, base_offset| {
-            opaque::locate_submsg(slice, base_offset, field_num)
-        })
+        opaque::locate_submsg_direct(raw_v, start, end, field_num)
     })();
     unwrap_or_raise(res)
 }
@@ -650,12 +916,17 @@ unsafe extern "C" fn rb_opaque_splice(
     replacements_v: VALUE,
 ) -> VALUE {
     let res = (|| {
-        let start = require_i64_decode(start_v, "omnibuf: invalid start_pos")?;
-        let end = require_i64_decode(end_v, "omnibuf: invalid end_pos")?;
-        let prefix = copy_string_to_vec(prefix_v)?;
-        with_copied_string_slice(raw_v, start, end, |slice, _| {
-            opaque::splice(&prefix, slice, replacements_v)
-        })
+        let start = require_usize_decode(start_v, "omnibuf: invalid start_pos")?;
+        let end = require_usize_decode(end_v, "omnibuf: invalid end_pos")?;
+        opaque::splice_direct(
+            Some(prefix_v),
+            raw_v,
+            start,
+            end,
+            fast_qnil(),
+            0,
+            replacements_v,
+        )
     })();
     unwrap_or_raise(res)
 }
@@ -711,23 +982,99 @@ unsafe extern "C" fn rb_install_fast_paths(_self: VALUE) -> VALUE {
         ob_gc_register_mark_object(c_opaque);
         OPAQUE_CLASS.store(c_opaque, Ordering::Relaxed);
 
+        // Message fast paths & TypedData helpers
         ob_define_method(
             m_msg,
             c"to_omnibuf".as_ptr(),
-            rb_fast_msg_to_omnibuf as *const c_void,
+            ob_c_fast_msg_to_omnibuf as *const c_void,
             -1,
         );
         ob_define_method(
             m_msg,
             c"marshal".as_ptr(),
-            rb_fast_msg_to_omnibuf as *const c_void,
+            ob_c_fast_msg_to_omnibuf as *const c_void,
             -1,
+        );
+        ob_define_method(
+            m_msg,
+            c"initialize_copy".as_ptr(),
+            ob_msg_initialize_copy as *const c_void,
+            1,
+        );
+        ob_define_method(
+            m_msg,
+            c"_omnibuf_get_slot".as_ptr(),
+            rb_msg_get_slot as *const c_void,
+            1,
+        );
+        ob_define_method(
+            m_msg,
+            c"_omnibuf_set_slot".as_ptr(),
+            rb_msg_set_slot as *const c_void,
+            2,
+        );
+        ob_define_method(
+            m_msg,
+            c"_omnibuf_get_oneof_cases".as_ptr(),
+            rb_msg_get_oneof_cases as *const c_void,
+            0,
+        );
+        ob_define_method(
+            m_msg,
+            c"_omnibuf_set_oneof_cases".as_ptr(),
+            rb_msg_set_oneof_cases as *const c_void,
+            1,
         );
         ob_define_method(
             m_msg_cm,
             c"unmarshal".as_ptr(),
             rb_fast_msg_unmarshal as *const c_void,
             -1,
+        );
+
+        // Opaque TypedData allocator, accessors & zero-copy fast paths
+        ob_define_opaque_alloc_func(c_opaque);
+        ob_define_method(
+            c_opaque,
+            c"initialize".as_ptr(),
+            rb_fast_opaque_initialize as *const c_void,
+            -1,
+        );
+        ob_define_method(
+            c_opaque,
+            c"initialize_copy".as_ptr(),
+            ob_opaque_initialize_copy as *const c_void,
+            1,
+        );
+        ob_define_method(
+            c_opaque,
+            c"buf".as_ptr(),
+            ob_opaque_buf_getter as *const c_void,
+            0,
+        );
+        ob_define_method(
+            c_opaque,
+            c"start_pos".as_ptr(),
+            ob_opaque_start_pos_getter as *const c_void,
+            0,
+        );
+        ob_define_method(
+            c_opaque,
+            c"end_pos".as_ptr(),
+            ob_opaque_end_pos_getter as *const c_void,
+            0,
+        );
+        ob_define_method(
+            c_opaque,
+            c"_opaque_reps_hash".as_ptr(),
+            rb_opaque_reps_hash_method as *const c_void,
+            0,
+        );
+        ob_define_method(
+            c_opaque,
+            c"_opaque_set_rep".as_ptr(),
+            rb_opaque_set_rep_method as *const c_void,
+            2,
         );
         ob_define_method(
             c_opaque,
@@ -755,6 +1102,12 @@ unsafe extern "C" fn rb_install_fast_paths(_self: VALUE) -> VALUE {
         );
         ob_define_method(
             c_opaque,
+            c"splice_field".as_ptr(),
+            rb_fast_opaque_splice_field as *const c_void,
+            -1,
+        );
+        ob_define_method(
+            c_opaque,
             c"marshal".as_ptr(),
             rb_fast_opaque_marshal as *const c_void,
             -1,
@@ -775,11 +1128,12 @@ pub extern "C" fn Init_omnibuf_native() {
         DECODE_ERR_CLASS.store(decode_err, Ordering::Relaxed);
         ENCODE_ERR_CLASS.store(encode_err, Ordering::Relaxed);
 
-        IVAR_BUF.store(intern_cstr(c"@buf") as ID, Ordering::Relaxed);
-        IVAR_START.store(intern_cstr(c"@start_pos") as ID, Ordering::Relaxed);
-        IVAR_END.store(intern_cstr(c"@end_pos") as ID, Ordering::Relaxed);
-        IVAR_REPS.store(intern_cstr(c"@replacements") as ID, Ordering::Relaxed);
+        SYM_UINT64.store(ob_id2sym(intern_cstr(c"uint64")), Ordering::Relaxed);
+        SYM_UINT32.store(ob_id2sym(intern_cstr(c"uint32")), Ordering::Relaxed);
+        SYM_MESSAGE.store(ob_id2sym(intern_cstr(c"message")), Ordering::Relaxed);
+        SYM_SUBMSG.store(ob_id2sym(intern_cstr(c"submsg")), Ordering::Relaxed);
 
+        MID_B.store(intern_cstr(c"b") as ID, Ordering::Relaxed);
         MID_TO_OMNIBUF_RUBY.store(intern_cstr(c"_to_omnibuf_ruby") as ID, Ordering::Relaxed);
         MID_UNMARSHAL_RUBY.store(intern_cstr(c"_unmarshal_ruby") as ID, Ordering::Relaxed);
         MID_OPAQUE_SUBMSG_RUBY.store(
@@ -792,6 +1146,8 @@ pub extern "C" fn Init_omnibuf_native() {
             intern_cstr(c"_get_submessage_ruby") as ID,
             Ordering::Relaxed,
         );
+        MID_OPAQUE_SPLICE_FIELD_RUBY
+            .store(intern_cstr(c"_splice_field_ruby") as ID, Ordering::Relaxed);
         MID_OPAQUE_MARSHAL_RUBY.store(intern_cstr(c"_marshal_ruby") as ID, Ordering::Relaxed);
 
         let m_native = ob_define_module_under(m_omnibuf, c"Native".as_ptr());
@@ -807,6 +1163,30 @@ pub extern "C" fn Init_omnibuf_native() {
             c"install_fast_paths".as_ptr(),
             rb_install_fast_paths as *const c_void,
             0,
+        );
+        ob_define_singleton_method(
+            m_native,
+            c"install_message_allocator".as_ptr(),
+            rb_install_message_allocator as *const c_void,
+            1,
+        );
+        ob_define_singleton_method(
+            m_native,
+            c"set_class_slot_count".as_ptr(),
+            rb_set_class_slot_count as *const c_void,
+            2,
+        );
+        ob_define_singleton_method(
+            m_native,
+            c"define_slot_getter".as_ptr(),
+            rb_define_slot_getter as *const c_void,
+            3,
+        );
+        ob_define_singleton_method(
+            m_native,
+            c"define_slot_setter".as_ptr(),
+            rb_define_slot_setter as *const c_void,
+            3,
         );
         ob_define_singleton_method(
             m_native,
