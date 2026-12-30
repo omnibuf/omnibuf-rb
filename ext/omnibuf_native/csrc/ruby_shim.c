@@ -568,13 +568,13 @@ static const ob_setter_fn ob_slot_setters[64] = {
 
 int ob_define_slot_getter(VALUE klass, const char *name, uint32_t slot) {
     if (slot >= 64) return 0;
-    rb_define_method(klass, name, (VALUE (*)(ANYARGS))ob_slot_getters[slot], 0);
+    rb_define_method(klass, name, ob_slot_getters[slot], 0);
     return 1;
 }
 
 int ob_define_slot_setter(VALUE klass, const char *name, uint32_t slot) {
     if (slot >= 64) return 0;
-    rb_define_method(klass, name, (VALUE (*)(ANYARGS))ob_slot_setters[slot], 1);
+    rb_define_method(klass, name, ob_slot_setters[slot], 1);
     return 1;
 }
 
