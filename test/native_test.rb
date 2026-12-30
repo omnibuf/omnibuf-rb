@@ -177,4 +177,77 @@ class NativeTest < Minitest::Test
       GC.stress = prev_stress
     end
   end
+
+  def test_large_uint32_array_prefix_varint_regression
+    skip "native extension not loaded" unless OmniBuf.native?
+
+    # Values > 536,870,911 encode as 9-byte Prefix-Varints. Counts around 220..400 sit between
+    # 2048/9 (~227) and 2048/5 (~409), exercising the C fast-path stack-buffer sizing guard.
+    [220, 228, 300, 380, 500].each do |count|
+      vals = Array.new(count) { |i| 536_870_912 + (i * 1_000_003) }
+      vals[-1] = 0xFFFF_FFFF
+      peer = OmniBufConformance::PeerUpdate.new(
+        asn: 64_512,
+        router_id: "rtr-#{count}",
+        prefixes: vals,
+        sequence: 9_876_543_210
+      )
+
+      # Call twice so the second call hits the C fast path with cached schema_id.
+      first_wire = peer.to_omnibuf
+      second_wire = peer.to_omnibuf
+      pure_wire = OmniBuf.with_pure_ruby { peer.to_omnibuf }
+
+      assert_equal pure_wire, first_wire
+      assert_equal pure_wire, second_wire
+
+      decoded = OmniBufConformance::PeerUpdate.unmarshal(second_wire)
+      assert_equal vals, decoded.prefixes
+      assert_equal 64_512, decoded.asn
+      assert_equal 9_876_543_210, decoded.sequence
+    end
+  end
+
+  def test_fast_copy_and_leaf_submessage_edge_lengths
+    skip "native extension not loaded" unless OmniBuf.native?
+
+    # Cover every branch of ob_fast_copy (0, 1, 2..3, 4..7, 8..15, 16..31, 32..64, >64, deferred >=2048).
+    lengths = [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 128, 2048, 4096]
+    lengths.each do |len|
+      str = ("a".."z").cycle.take(len).join
+      loc = OmniBufConformance::Location.new(
+        region: str,
+        datacenter: "dc-#{len}",
+        city: "c",
+        rack: len,
+        latitude: 1.5,
+        longitude: -2.25
+      )
+      nb = OmniBufConformance::Neighbor.new(
+        peer_asn: 3356,
+        router: str,
+        latency_us: 850,
+        established: len.even?
+      )
+      peer = OmniBufConformance::PeerUpdate.new(
+        asn: 64_512,
+        router_id: str,
+        tags: [str],
+        location: loc,
+        neighbors: [nb]
+      )
+
+      # Prime schema_id then exercise C fast path on both top-level leaf and nested message.
+      loc.to_omnibuf
+      assert_equal OmniBuf.with_pure_ruby { loc.to_omnibuf }, loc.to_omnibuf
+
+      peer.to_omnibuf
+      wire = peer.to_omnibuf
+      assert_equal OmniBuf.with_pure_ruby { peer.to_omnibuf }, wire
+      decoded = OmniBufConformance::PeerUpdate.unmarshal(wire)
+      assert_equal str, decoded.router_id
+      assert_equal str, decoded.location.region
+      assert_equal str, decoded.neighbors.first.router
+    end
+  end
 end

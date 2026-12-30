@@ -3,6 +3,14 @@
 #include <stdint.h>
 #include <string.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#define OB_ALWAYS_INLINE inline __attribute__((always_inline))
+#define OB_COLD_NOINLINE __attribute__((noinline, cold))
+#else
+#define OB_ALWAYS_INLINE inline
+#define OB_COLD_NOINLINE
+#endif
+
 static int ob_utf8_enc_idx = -1;
 static int ob_usascii_enc_idx = -1;
 static int ob_ascii8bit_enc_idx = -1;
@@ -348,7 +356,7 @@ static const rb_data_type_t ob_msg_type = {
     RUBY_TYPED_FREE_IMMEDIATELY | RUBY_TYPED_WB_PROTECTED,
 };
 
-static inline int ob_is_msg(VALUE obj) {
+static OB_ALWAYS_INLINE int ob_is_msg(VALUE obj) {
     return RB_TYPE_P(obj, T_DATA) && RTYPEDDATA_P(obj) && RTYPEDDATA_TYPE(obj) == &ob_msg_type;
 }
 
@@ -619,7 +627,8 @@ typedef struct {
     uint32_t field_count;
     uint32_t min_cap;
     uint8_t fast_eligible;
-    ObCField *fields;
+    uint8_t is_leaf;
+    ObCField *fields; /* pre-reversed field order so hot loops iterate forward 0..field_count */
 } ObCSchema;
 
 static ObCSchema *ob_c_schemas = NULL;
@@ -645,6 +654,7 @@ void ob_c_schema_register(
             next[i].field_count = 0;
             next[i].min_cap = 0;
             next[i].fast_eligible = 0;
+            next[i].is_leaf = 0;
             next[i].fields = NULL;
         }
         ob_c_schemas = next;
@@ -662,21 +672,35 @@ void ob_c_schema_register(
     s->field_count = field_count;
     s->min_cap = min_cap;
     uint8_t eligible = (has_oneofs || has_long_tag) ? 0 : 1;
+    uint8_t is_leaf = eligible;
     if (field_count > 0) {
         s->fields = (ObCField *)malloc((size_t)field_count * sizeof(ObCField));
         if (!s->fields) {
             s->field_count = 0;
             s->fast_eligible = 0;
+            s->is_leaf = 0;
             return;
         }
-        memcpy(s->fields, fields, (size_t)field_count * sizeof(ObCField));
         for (uint32_t i = 0; i < field_count; i++) {
-            if (fields[i].kind == OB_CK_MAP) {
+            ObCField f = fields[field_count - 1 - i];
+            if (f.kind == OB_CK_MAP) {
                 eligible = 0;
+                is_leaf = 0;
+            } else if (f.kind > OB_CK_BYTES) {
+                is_leaf = 0;
             }
+            /* Pre-align 1-byte tags into the high byte of the 16-bit store for branchless tag writes. */
+            if (f.tag_len == 1) {
+                f.tag_u16 = (uint16_t)(f.tag_u16 << 8);
+            }
+            if (f.bool_true_tag_len == 1) {
+                f.bool_true_tag_u16 = (uint16_t)(f.bool_true_tag_u16 << 8);
+            }
+            s->fields[i] = f;
         }
     }
     s->fast_eligible = eligible;
+    s->is_leaf = is_leaf;
 }
 
 #define OB_C_STACK_CAP 2048
@@ -690,57 +714,52 @@ typedef struct {
 } ObCBlob;
 
 typedef struct {
-    uint8_t *pos;
     uint8_t *start;
     uint8_t *end;
     size_t deferred_bytes;
     uint32_t blobs_len;
     ObCBlob blobs[OB_C_MAX_BLOBS];
-    uint8_t stack[OB_C_STACK_CAP];
 } ObCRevBuf;
 
-#if defined(__GNUC__) || defined(__clang__)
-#define OB_ALWAYS_INLINE inline __attribute__((always_inline))
-#else
-#define OB_ALWAYS_INLINE inline
-#endif
-
-static OB_ALWAYS_INLINE void ob_fast_copy(uint8_t *dst, const uint8_t *src, size_t len) {
+static OB_ALWAYS_INLINE void ob_fast_copy(
+    uint8_t * __restrict dst,
+    const uint8_t * __restrict src,
+    size_t len
+) {
     if (RB_LIKELY(len <= 64)) {
-        while (len >= 8) {
+        if (len >= 16) {
+            if (len >= 32) {
+                memcpy(dst, src, 32);
+                memcpy(dst + len - 32, src + len - 32, 32);
+            } else {
+                memcpy(dst, src, 16);
+                memcpy(dst + len - 16, src + len - 16, 16);
+            }
+        } else if (len >= 8) {
             memcpy(dst, src, 8);
-            dst += 8;
-            src += 8;
-            len -= 8;
-        }
-        if (len >= 4) {
+            memcpy(dst + len - 8, src + len - 8, 8);
+        } else if (len >= 4) {
             memcpy(dst, src, 4);
-            dst += 4;
-            src += 4;
-            len -= 4;
-        }
-        if (len >= 2) {
+            memcpy(dst + len - 4, src + len - 4, 4);
+        } else if (len >= 2) {
             memcpy(dst, src, 2);
-            dst += 2;
-            src += 2;
-            len -= 2;
-        }
-        if (len) {
+            memcpy(dst + len - 2, src + len - 2, 2);
+        } else if (len == 1) {
             *dst = *src;
         }
-    } else {
-        memcpy(dst, src, len);
+        return;
     }
+    memcpy(dst, src, len);
 }
 
 static OB_ALWAYS_INLINE uint8_t *ob_put_varint_rev(uint8_t *pos, uint64_t v) {
-    if (RB_LIKELY(v < 128)) {
+    if (v < 128) {
         *--pos = (uint8_t)((v << 1) | 1);
-    } else if (RB_LIKELY(v < 16384)) {
+    } else if (v < 16384) {
         uint16_t enc = (uint16_t)((v << 2) | 2);
         pos -= 2;
         memcpy(pos, &enc, 2);
-    } else if (RB_LIKELY(v < 536870912)) {
+    } else if (v < 536870912) {
         uint32_t enc = (uint32_t)((v << 3) | 4);
         pos -= 4;
         memcpy(pos, &enc, 4);
@@ -762,22 +781,10 @@ static OB_ALWAYS_INLINE uint8_t *ob_put_container_len_rev(uint8_t *pos, size_t b
     return ob_put_varint_rev(pos, (uint64_t)body_len);
 }
 
+/* Branchless 1- or 2-byte reverse tag write (requires >= 2 bytes available below pos). */
 static OB_ALWAYS_INLINE uint8_t *ob_put_tag_u16_rev(uint8_t *pos, uint16_t tag_u16, uint8_t tag_len) {
-    if (RB_LIKELY(tag_len == 1)) {
-        *--pos = (uint8_t)tag_u16;
-    } else {
-        pos -= 2;
-        memcpy(pos, &tag_u16, 2);
-    }
-    return pos;
-}
-
-static OB_ALWAYS_INLINE size_t ob_crb_buf_written(const ObCRevBuf *rb) {
-    return (size_t)(rb->end - rb->pos);
-}
-
-static OB_ALWAYS_INLINE size_t ob_crb_written(const ObCRevBuf *rb) {
-    return (size_t)(rb->end - rb->pos) + rb->deferred_bytes;
+    memcpy(pos - 2, &tag_u16, 2);
+    return pos - tag_len;
 }
 
 static OB_ALWAYS_INLINE uint64_t ob_c_zigzag(int64_t n) {
@@ -790,31 +797,34 @@ static OB_ALWAYS_INLINE int ob_c_string_fast_utf8_ok(VALUE v) {
     if (cr == ENC_CODERANGE_VALID) {
 #ifdef RB_ENCODING_GET_INLINED
         int enc_idx = RB_ENCODING_GET_INLINED(v);
-        if (enc_idx == RUBY_ENCODING_INLINE_MAX) enc_idx = rb_enc_get_index(v);
+        return (enc_idx == ob_utf8_enc_idx || enc_idx == ob_usascii_enc_idx) ? 1 : 0;
 #else
         int enc_idx = rb_enc_get_index(v);
-#endif
         return (enc_idx == ob_utf8_enc_idx || enc_idx == ob_usascii_enc_idx) ? 1 : 0;
+#endif
     }
     return 0;
 }
 
 static OB_ALWAYS_INLINE uint8_t *ob_c_write_str_fast(
-    ObCRevBuf *rb,
-    uint8_t *pos,
+    ObCRevBuf * __restrict rb,
+    uint8_t * __restrict pos,
+    const uint8_t *start,
+    const uint8_t *end,
     VALUE v,
     int check_utf8,
     int omit_empty,
+    size_t reserve,
     int *wrote_out
 ) {
     if (RB_UNLIKELY(!RB_TYPE_P(v, T_STRING))) return NULL;
     size_t len = (size_t)RSTRING_LEN(v);
-    if (len == 0) {
+    if (RB_UNLIKELY(len == 0)) {
         if (omit_empty) {
             *wrote_out = 0;
             return pos;
         }
-        if (RB_UNLIKELY((size_t)(pos - rb->start) < 16)) return NULL;
+        if (RB_UNLIKELY((size_t)(pos - start) < reserve)) return NULL;
         *wrote_out = 1;
         *--pos = 1; /* varint(0) = 0x01 */
         return pos;
@@ -823,16 +833,19 @@ static OB_ALWAYS_INLINE uint8_t *ob_c_write_str_fast(
         return NULL;
     }
     *wrote_out = 1;
-    if (RB_UNLIKELY(len >= OB_C_LARGE_BLOB) && rb->blobs_len < OB_C_MAX_BLOBS) {
-        if (RB_UNLIKELY((size_t)(pos - rb->start) < 24)) return NULL;
-        ObCBlob *b = &rb->blobs[rb->blobs_len++];
-        b->buf_written_after = (size_t)(rb->end - pos);
-        b->val = v;
-        b->len = len;
-        rb->deferred_bytes += len;
-        return ob_put_varint_rev(pos, (uint64_t)len);
+    if (RB_UNLIKELY(len >= OB_C_LARGE_BLOB)) {
+        if (RB_LIKELY(rb->blobs_len < OB_C_MAX_BLOBS)) {
+            if (RB_UNLIKELY((size_t)(pos - start) < reserve)) return NULL;
+            ObCBlob *b = &rb->blobs[rb->blobs_len++];
+            b->buf_written_after = (size_t)(end - pos);
+            b->val = v;
+            b->len = len;
+            rb->deferred_bytes += len;
+            return ob_put_varint_rev(pos, (uint64_t)len);
+        }
+        return NULL;
     }
-    if (RB_UNLIKELY((size_t)(pos - rb->start) < len + 24)) return NULL;
+    if (RB_UNLIKELY((size_t)(pos - start) < len + reserve)) return NULL;
     pos -= len;
     ob_fast_copy(pos, (const uint8_t *)RSTRING_PTR(v), len);
     if (RB_LIKELY(len < 128)) {
@@ -842,149 +855,23 @@ static OB_ALWAYS_INLINE uint8_t *ob_c_write_str_fast(
     return ob_put_varint_rev(pos, (uint64_t)len);
 }
 
-static uint8_t *ob_c_encode_object_body(
-    ObCRevBuf *rb,
-    uint8_t *pos,
+static OB_ALWAYS_INLINE uint8_t *ob_c_encode_leaf_body(
+    ObCRevBuf * __restrict rb,
+    uint8_t * __restrict pos,
+    const uint8_t *start,
+    const uint8_t *end,
     const ObCSchema *schema,
-    const ObMsg *m,
-    int depth
-);
-
-static OB_ALWAYS_INLINE uint8_t *ob_c_encode_subobj(
-    ObCRevBuf *rb,
-    uint8_t *pos,
-    size_t schema_id,
-    VALUE obj,
-    int depth
-) {
-    if (RB_UNLIKELY(depth > 64 || schema_id >= ob_c_schemas_len)) return NULL;
-    const ObCSchema *schema = &ob_c_schemas[schema_id];
-    if (RB_UNLIKELY(!schema->fast_eligible || !ob_is_msg(obj))) return NULL;
-    ObMsg *m = (ObMsg *)RTYPEDDATA_DATA(obj);
-    if (RB_UNLIKELY(m->schema_id != schema_id)) {
-        if (RBASIC_CLASS(obj) == schema->klass) {
-            m->schema_id = schema_id;
-        } else {
-            return NULL;
-        }
-    }
-    return ob_c_encode_object_body(rb, pos, schema, m, depth);
-}
-
-static OB_ALWAYS_INLINE uint8_t *ob_c_write_scalar_payload_fast(
-    ObCRevBuf *rb,
-    uint8_t *pos,
-    uint8_t kind,
-    VALUE v
-) {
-    if (RB_UNLIKELY((size_t)(pos - rb->start) < 16)) return NULL;
-    switch (kind) {
-    case OB_CK_UINT32: {
-        if (RB_UNLIKELY(!RB_FIXNUM_P(v))) return NULL;
-        long x = FIX2LONG(v);
-        if (RB_UNLIKELY(x < 0)) return NULL;
-        return ob_put_varint_rev(pos, (uint64_t)x & 0xFFFFFFFFULL);
-    }
-    case OB_CK_UINT64: {
-        if (RB_UNLIKELY(!RB_FIXNUM_P(v))) return NULL;
-        long x = FIX2LONG(v);
-        if (RB_UNLIKELY(x < 0)) return NULL;
-        return ob_put_varint_rev(pos, (uint64_t)x);
-    }
-    case OB_CK_SINT32: {
-        if (RB_UNLIKELY(!RB_FIXNUM_P(v))) return NULL;
-        long x = FIX2LONG(v);
-        if (RB_UNLIKELY(x < INT32_MIN || x > INT32_MAX)) return NULL;
-        return ob_put_varint_rev(pos, ob_c_zigzag((int64_t)(int32_t)x));
-    }
-    case OB_CK_SINT64: {
-        if (RB_UNLIKELY(!RB_FIXNUM_P(v))) return NULL;
-        return ob_put_varint_rev(pos, ob_c_zigzag((int64_t)FIX2LONG(v)));
-    }
-    case OB_CK_BOOL:
-        *--pos = RB_TEST(v) ? 1 : 0;
-        return pos;
-    case OB_CK_FIXED32: {
-        if (RB_UNLIKELY(!RB_FIXNUM_P(v))) return NULL;
-        long x = FIX2LONG(v);
-        if (RB_UNLIKELY(x < 0)) return NULL;
-        uint32_t u = (uint32_t)x;
-        pos -= 4;
-        memcpy(pos, &u, 4);
-        return pos;
-    }
-    case OB_CK_FIXED64: {
-        if (RB_UNLIKELY(!RB_FIXNUM_P(v))) return NULL;
-        long x = FIX2LONG(v);
-        if (RB_UNLIKELY(x < 0)) return NULL;
-        uint64_t u = (uint64_t)x;
-        pos -= 8;
-        memcpy(pos, &u, 8);
-        return pos;
-    }
-    case OB_CK_SFIXED32: {
-        if (RB_UNLIKELY(!RB_FIXNUM_P(v))) return NULL;
-        uint32_t u = (uint32_t)(int32_t)FIX2LONG(v);
-        pos -= 4;
-        memcpy(pos, &u, 4);
-        return pos;
-    }
-    case OB_CK_SFIXED64: {
-        if (RB_UNLIKELY(!RB_FIXNUM_P(v))) return NULL;
-        uint64_t u = (uint64_t)(int64_t)FIX2LONG(v);
-        pos -= 8;
-        memcpy(pos, &u, 8);
-        return pos;
-    }
-    case OB_CK_FLOAT32: {
-        double d;
-        if (RB_LIKELY(RB_FLOAT_TYPE_P(v))) d = RFLOAT_VALUE(v);
-        else if (RB_FIXNUM_P(v)) d = (double)FIX2LONG(v);
-        else return NULL;
-        float f = (float)d;
-        pos -= 4;
-        memcpy(pos, &f, 4);
-        return pos;
-    }
-    case OB_CK_FLOAT64: {
-        double d;
-        if (RB_LIKELY(RB_FLOAT_TYPE_P(v))) d = RFLOAT_VALUE(v);
-        else if (RB_FIXNUM_P(v)) d = (double)FIX2LONG(v);
-        else return NULL;
-        pos -= 8;
-        memcpy(pos, &d, 8);
-        return pos;
-    }
-    case OB_CK_STRING: {
-        int wrote = 0;
-        return ob_c_write_str_fast(rb, pos, v, 1, 0, &wrote);
-    }
-    case OB_CK_BYTES: {
-        int wrote = 0;
-        return ob_c_write_str_fast(rb, pos, v, 0, 0, &wrote);
-    }
-    default:
-        return NULL;
-    }
-}
-
-static uint8_t *ob_c_encode_object_body(
-    ObCRevBuf *rb,
-    uint8_t *pos,
-    const ObCSchema *schema,
-    const ObMsg *m,
-    int depth
+    const ObMsg *m
 ) {
     uint32_t n = schema->field_count;
     if (RB_UNLIKELY(m->capacity < schema->min_cap)) return NULL;
-    uint8_t *const start = rb->start;
     if (RB_UNLIKELY((size_t)(pos - start) < (size_t)n * 12 + 32)) return NULL;
 
-    const VALUE *slots = m->slots;
-    const ObCField *fields = schema->fields;
+    const VALUE * __restrict slots = m->slots;
+    const ObCField * __restrict fields = schema->fields;
 
-    for (uint32_t i = n; i > 0; i--) {
-        const ObCField *f = &fields[i - 1];
+    for (uint32_t i = 0; i < n; i++) {
+        const ObCField *f = &fields[i];
         VALUE val = slots[f->slot_idx];
         if (NIL_P(val)) continue;
         int omit = f->omit_empty;
@@ -993,11 +880,9 @@ static uint8_t *ob_c_encode_object_body(
         case OB_CK_BOOL: {
             int b = RB_TEST(val) ? 1 : 0;
             if (!b && omit) continue;
-            if (b) {
-                pos = ob_put_tag_u16_rev(pos, f->bool_true_tag_u16, f->bool_true_tag_len);
-            } else {
-                pos = ob_put_tag_u16_rev(pos, f->tag_u16, f->tag_len);
-            }
+            uint16_t t = b ? f->bool_true_tag_u16 : f->tag_u16;
+            uint8_t tlen = b ? f->bool_true_tag_len : f->tag_len;
+            pos = ob_put_tag_u16_rev(pos, t, tlen);
             continue;
         }
         case OB_CK_UINT32: {
@@ -1099,24 +984,319 @@ static uint8_t *ob_c_encode_object_body(
         }
         case OB_CK_STRING: {
             int wrote = 0;
-            pos = ob_c_write_str_fast(rb, pos, val, 1, omit, &wrote);
+            size_t reserve = (size_t)(n - i) * 12 + 32;
+            pos = ob_c_write_str_fast(rb, pos, start, end, val, 1, omit, reserve, &wrote);
             if (RB_UNLIKELY(!pos)) return NULL;
             if (!wrote) continue;
             break;
         }
         case OB_CK_BYTES: {
             int wrote = 0;
-            pos = ob_c_write_str_fast(rb, pos, val, 0, omit, &wrote);
+            size_t reserve = (size_t)(n - i) * 12 + 32;
+            pos = ob_c_write_str_fast(rb, pos, start, end, val, 0, omit, reserve, &wrote);
+            if (RB_UNLIKELY(!pos)) return NULL;
+            if (!wrote) continue;
+            break;
+        }
+        default:
+            return NULL;
+        }
+
+        pos = ob_put_tag_u16_rev(pos, f->tag_u16, f->tag_len);
+    }
+
+    return pos;
+}
+
+static uint8_t *ob_c_encode_object_body(
+    ObCRevBuf * __restrict rb,
+    uint8_t * __restrict pos,
+    const uint8_t *start,
+    const uint8_t *end,
+    const ObCSchema *schema,
+    const ObMsg *m,
+    int depth
+);
+
+static OB_ALWAYS_INLINE uint8_t *ob_c_encode_subobj(
+    ObCRevBuf * __restrict rb,
+    uint8_t * __restrict pos,
+    const uint8_t *start,
+    const uint8_t *end,
+    size_t schema_id,
+    VALUE obj,
+    int depth
+) {
+    if (RB_UNLIKELY(depth > 64 || schema_id >= ob_c_schemas_len)) return NULL;
+    const ObCSchema *schema = &ob_c_schemas[schema_id];
+    if (RB_UNLIKELY(!schema->fast_eligible || !ob_is_msg(obj))) return NULL;
+    ObMsg *m = (ObMsg *)RTYPEDDATA_DATA(obj);
+    if (RB_UNLIKELY(m->schema_id != schema_id)) {
+        if (RBASIC_CLASS(obj) == schema->klass) {
+            m->schema_id = schema_id;
+        } else {
+            return NULL;
+        }
+    }
+    if (RB_LIKELY(schema->is_leaf)) {
+        return ob_c_encode_leaf_body(rb, pos, start, end, schema, m);
+    }
+    return ob_c_encode_object_body(rb, pos, start, end, schema, m, depth);
+}
+
+static OB_ALWAYS_INLINE uint8_t *ob_c_write_scalar_payload_fast(
+    ObCRevBuf * __restrict rb,
+    uint8_t * __restrict pos,
+    const uint8_t *start,
+    const uint8_t *end,
+    uint8_t kind,
+    VALUE v
+) {
+    if (RB_UNLIKELY((size_t)(pos - start) < 16)) return NULL;
+    switch (kind) {
+    case OB_CK_UINT32: {
+        if (RB_UNLIKELY(!RB_FIXNUM_P(v))) return NULL;
+        long x = FIX2LONG(v);
+        if (RB_UNLIKELY(x < 0)) return NULL;
+        return ob_put_varint_rev(pos, (uint64_t)x & 0xFFFFFFFFULL);
+    }
+    case OB_CK_UINT64: {
+        if (RB_UNLIKELY(!RB_FIXNUM_P(v))) return NULL;
+        long x = FIX2LONG(v);
+        if (RB_UNLIKELY(x < 0)) return NULL;
+        return ob_put_varint_rev(pos, (uint64_t)x);
+    }
+    case OB_CK_SINT32: {
+        if (RB_UNLIKELY(!RB_FIXNUM_P(v))) return NULL;
+        long x = FIX2LONG(v);
+        if (RB_UNLIKELY(x < INT32_MIN || x > INT32_MAX)) return NULL;
+        return ob_put_varint_rev(pos, ob_c_zigzag((int64_t)(int32_t)x));
+    }
+    case OB_CK_SINT64: {
+        if (RB_UNLIKELY(!RB_FIXNUM_P(v))) return NULL;
+        return ob_put_varint_rev(pos, ob_c_zigzag((int64_t)FIX2LONG(v)));
+    }
+    case OB_CK_BOOL:
+        *--pos = RB_TEST(v) ? 1 : 0;
+        return pos;
+    case OB_CK_FIXED32: {
+        if (RB_UNLIKELY(!RB_FIXNUM_P(v))) return NULL;
+        long x = FIX2LONG(v);
+        if (RB_UNLIKELY(x < 0)) return NULL;
+        uint32_t u = (uint32_t)x;
+        pos -= 4;
+        memcpy(pos, &u, 4);
+        return pos;
+    }
+    case OB_CK_FIXED64: {
+        if (RB_UNLIKELY(!RB_FIXNUM_P(v))) return NULL;
+        long x = FIX2LONG(v);
+        if (RB_UNLIKELY(x < 0)) return NULL;
+        uint64_t u = (uint64_t)x;
+        pos -= 8;
+        memcpy(pos, &u, 8);
+        return pos;
+    }
+    case OB_CK_SFIXED32: {
+        if (RB_UNLIKELY(!RB_FIXNUM_P(v))) return NULL;
+        uint32_t u = (uint32_t)(int32_t)FIX2LONG(v);
+        pos -= 4;
+        memcpy(pos, &u, 4);
+        return pos;
+    }
+    case OB_CK_SFIXED64: {
+        if (RB_UNLIKELY(!RB_FIXNUM_P(v))) return NULL;
+        uint64_t u = (uint64_t)(int64_t)FIX2LONG(v);
+        pos -= 8;
+        memcpy(pos, &u, 8);
+        return pos;
+    }
+    case OB_CK_FLOAT32: {
+        double d;
+        if (RB_LIKELY(RB_FLOAT_TYPE_P(v))) d = RFLOAT_VALUE(v);
+        else if (RB_FIXNUM_P(v)) d = (double)FIX2LONG(v);
+        else return NULL;
+        float f = (float)d;
+        pos -= 4;
+        memcpy(pos, &f, 4);
+        return pos;
+    }
+    case OB_CK_FLOAT64: {
+        double d;
+        if (RB_LIKELY(RB_FLOAT_TYPE_P(v))) d = RFLOAT_VALUE(v);
+        else if (RB_FIXNUM_P(v)) d = (double)FIX2LONG(v);
+        else return NULL;
+        pos -= 8;
+        memcpy(pos, &d, 8);
+        return pos;
+    }
+    case OB_CK_STRING: {
+        int wrote = 0;
+        return ob_c_write_str_fast(rb, pos, start, end, v, 1, 0, 24, &wrote);
+    }
+    case OB_CK_BYTES: {
+        int wrote = 0;
+        return ob_c_write_str_fast(rb, pos, start, end, v, 0, 0, 24, &wrote);
+    }
+    default:
+        return NULL;
+    }
+}
+
+static uint8_t *ob_c_encode_object_body(
+    ObCRevBuf * __restrict rb,
+    uint8_t * __restrict pos,
+    const uint8_t *start,
+    const uint8_t *end,
+    const ObCSchema *schema,
+    const ObMsg *m,
+    int depth
+) {
+    uint32_t n = schema->field_count;
+    if (RB_UNLIKELY(m->capacity < schema->min_cap)) return NULL;
+    if (RB_UNLIKELY((size_t)(pos - start) < (size_t)n * 12 + 32)) return NULL;
+
+    const VALUE * __restrict slots = m->slots;
+    const ObCField * __restrict fields = schema->fields;
+
+    for (uint32_t i = 0; i < n; i++) {
+        const ObCField *f = &fields[i];
+        VALUE val = slots[f->slot_idx];
+        if (NIL_P(val)) continue;
+        int omit = f->omit_empty;
+
+        switch (f->kind) {
+        case OB_CK_BOOL: {
+            int b = RB_TEST(val) ? 1 : 0;
+            if (!b && omit) continue;
+            uint16_t t = b ? f->bool_true_tag_u16 : f->tag_u16;
+            uint8_t tlen = b ? f->bool_true_tag_len : f->tag_len;
+            pos = ob_put_tag_u16_rev(pos, t, tlen);
+            continue;
+        }
+        case OB_CK_UINT32: {
+            if (RB_UNLIKELY(!RB_FIXNUM_P(val))) return NULL;
+            long x = FIX2LONG(val);
+            if (RB_UNLIKELY(x < 0)) return NULL;
+            uint64_t u = (uint64_t)x & 0xFFFFFFFFULL;
+            if (omit && u == 0) continue;
+            pos = ob_put_varint_rev(pos, u);
+            break;
+        }
+        case OB_CK_UINT64: {
+            if (RB_UNLIKELY(!RB_FIXNUM_P(val))) return NULL;
+            long x = FIX2LONG(val);
+            if (RB_UNLIKELY(x < 0)) return NULL;
+            uint64_t u = (uint64_t)x;
+            if (omit && u == 0) continue;
+            pos = ob_put_varint_rev(pos, u);
+            break;
+        }
+        case OB_CK_SINT32: {
+            if (RB_UNLIKELY(!RB_FIXNUM_P(val))) return NULL;
+            long x = FIX2LONG(val);
+            if (RB_UNLIKELY(x < INT32_MIN || x > INT32_MAX)) return NULL;
+            int32_t n32 = (int32_t)x;
+            if (omit && n32 == 0) continue;
+            pos = ob_put_varint_rev(pos, ob_c_zigzag((int64_t)n32));
+            break;
+        }
+        case OB_CK_SINT64: {
+            if (RB_UNLIKELY(!RB_FIXNUM_P(val))) return NULL;
+            int64_t nv = (int64_t)FIX2LONG(val);
+            if (omit && nv == 0) continue;
+            pos = ob_put_varint_rev(pos, ob_c_zigzag(nv));
+            break;
+        }
+        case OB_CK_FIXED32: {
+            if (RB_UNLIKELY(!RB_FIXNUM_P(val))) return NULL;
+            long x = FIX2LONG(val);
+            if (RB_UNLIKELY(x < 0)) return NULL;
+            uint32_t u = (uint32_t)x;
+            if (omit && u == 0) continue;
+            pos -= 4;
+            memcpy(pos, &u, 4);
+            break;
+        }
+        case OB_CK_FIXED64: {
+            if (RB_UNLIKELY(!RB_FIXNUM_P(val))) return NULL;
+            long x = FIX2LONG(val);
+            if (RB_UNLIKELY(x < 0)) return NULL;
+            uint64_t u = (uint64_t)x;
+            if (omit && u == 0) continue;
+            pos -= 8;
+            memcpy(pos, &u, 8);
+            break;
+        }
+        case OB_CK_SFIXED32: {
+            if (RB_UNLIKELY(!RB_FIXNUM_P(val))) return NULL;
+            int32_t nv = (int32_t)FIX2LONG(val);
+            if (omit && nv == 0) continue;
+            uint32_t u = (uint32_t)nv;
+            pos -= 4;
+            memcpy(pos, &u, 4);
+            break;
+        }
+        case OB_CK_SFIXED64: {
+            if (RB_UNLIKELY(!RB_FIXNUM_P(val))) return NULL;
+            int64_t nv = (int64_t)FIX2LONG(val);
+            if (omit && nv == 0) continue;
+            uint64_t u = (uint64_t)nv;
+            pos -= 8;
+            memcpy(pos, &u, 8);
+            break;
+        }
+        case OB_CK_FLOAT32: {
+            double d;
+            if (RB_LIKELY(RB_FLOAT_TYPE_P(val))) d = RFLOAT_VALUE(val);
+            else if (RB_FIXNUM_P(val)) d = (double)FIX2LONG(val);
+            else return NULL;
+            float fv = (float)d;
+            uint32_t bits;
+            memcpy(&bits, &fv, 4);
+            if (omit && bits == 0) continue;
+            pos -= 4;
+            memcpy(pos, &bits, 4);
+            break;
+        }
+        case OB_CK_FLOAT64: {
+            double d;
+            if (RB_LIKELY(RB_FLOAT_TYPE_P(val))) d = RFLOAT_VALUE(val);
+            else if (RB_FIXNUM_P(val)) d = (double)FIX2LONG(val);
+            else return NULL;
+            uint64_t bits;
+            memcpy(&bits, &d, 8);
+            if (omit && bits == 0) continue;
+            pos -= 8;
+            memcpy(pos, &bits, 8);
+            break;
+        }
+        case OB_CK_STRING: {
+            int wrote = 0;
+            size_t reserve = (size_t)(n - i) * 12 + 32;
+            pos = ob_c_write_str_fast(rb, pos, start, end, val, 1, omit, reserve, &wrote);
+            if (RB_UNLIKELY(!pos)) return NULL;
+            if (!wrote) continue;
+            break;
+        }
+        case OB_CK_BYTES: {
+            int wrote = 0;
+            size_t reserve = (size_t)(n - i) * 12 + 32;
+            pos = ob_c_write_str_fast(rb, pos, start, end, val, 0, omit, reserve, &wrote);
             if (RB_UNLIKELY(!pos)) return NULL;
             if (!wrote) continue;
             break;
         }
         case OB_CK_SUBMSG: {
-            size_t start_w = (size_t)(rb->end - pos) + rb->deferred_bytes;
-            pos = ob_c_encode_subobj(rb, pos, f->sub_schema_id, val, depth + 1);
+            uint8_t *pos_before = pos;
+            size_t def_before = RB_UNLIKELY(rb->blobs_len != 0) ? rb->deferred_bytes : 0;
+            pos = ob_c_encode_subobj(rb, pos, start, end, f->sub_schema_id, val, depth + 1);
             if (RB_UNLIKELY(!pos)) return NULL;
-            if (RB_UNLIKELY((size_t)(pos - start) < 20)) return NULL;
-            size_t body_len = ((size_t)(rb->end - pos) + rb->deferred_bytes) - start_w;
+            if (RB_UNLIKELY((size_t)(pos - start) < (size_t)(n - i) * 12 + 32)) return NULL;
+            size_t body_len = (size_t)(pos_before - pos);
+            if (RB_UNLIKELY(rb->blobs_len != 0)) {
+                body_len += rb->deferred_bytes - def_before;
+            }
             pos = ob_put_container_len_rev(pos, body_len);
             break;
         }
@@ -1125,40 +1305,70 @@ static uint8_t *ob_c_encode_object_body(
             size_t len = (size_t)RARRAY_LEN(val);
             if (len == 0 && omit) continue;
             if (RB_UNLIKELY(depth + 1 > 64)) return NULL;
-            const VALUE *items = RARRAY_CONST_PTR(val);
-            size_t start_w = (size_t)(rb->end - pos) + rb->deferred_bytes;
+            const VALUE * __restrict items = RARRAY_CONST_PTR(val);
+            uint8_t *pos_before = pos;
+            size_t def_before = RB_UNLIKELY(rb->blobs_len != 0) ? rb->deferred_bytes : 0;
             uint8_t ek = f->elem_kind;
             if (ek == OB_CK_SUBMSG) {
                 size_t sub_id = f->sub_schema_id;
                 if (RB_UNLIKELY(depth + 2 > 64 || sub_id >= ob_c_schemas_len)) return NULL;
                 const ObCSchema *sub_schema = &ob_c_schemas[sub_id];
                 if (RB_UNLIKELY(!sub_schema->fast_eligible)) return NULL;
-                for (size_t j = len; j > 0; j--) {
-                    VALUE elem = items[j - 1];
-                    if (RB_UNLIKELY(!ob_is_msg(elem))) return NULL;
-                    ObMsg *em = (ObMsg *)RTYPEDDATA_DATA(elem);
-                    if (RB_UNLIKELY(em->schema_id != sub_id)) {
-                        if (RBASIC_CLASS(elem) == sub_schema->klass) {
-                            em->schema_id = sub_id;
-                        } else {
-                            return NULL;
+                if (RB_LIKELY(sub_schema->is_leaf)) {
+                    for (size_t j = len; j > 0; j--) {
+                        VALUE elem = items[j - 1];
+                        if (RB_UNLIKELY(!ob_is_msg(elem))) return NULL;
+                        ObMsg *em = (ObMsg *)RTYPEDDATA_DATA(elem);
+                        if (RB_UNLIKELY(em->schema_id != sub_id)) {
+                            if (RBASIC_CLASS(elem) == sub_schema->klass) {
+                                em->schema_id = sub_id;
+                            } else {
+                                return NULL;
+                            }
                         }
+                        uint8_t *elem_pos_before = pos;
+                        size_t elem_def_before = RB_UNLIKELY(rb->blobs_len != 0) ? rb->deferred_bytes : 0;
+                        pos = ob_c_encode_leaf_body(rb, pos, start, end, sub_schema, em);
+                        if (RB_UNLIKELY(!pos)) return NULL;
+                        if (RB_UNLIKELY((size_t)(pos - start) < 12)) return NULL;
+                        size_t elem_len = (size_t)(elem_pos_before - pos);
+                        if (RB_UNLIKELY(rb->blobs_len != 0)) {
+                            elem_len += rb->deferred_bytes - elem_def_before;
+                        }
+                        pos = ob_put_container_len_rev(pos, elem_len);
                     }
-                    size_t elem_start = (size_t)(rb->end - pos) + rb->deferred_bytes;
-                    pos = ob_c_encode_object_body(rb, pos, sub_schema, em, depth + 2);
-                    if (RB_UNLIKELY(!pos)) return NULL;
-                    if (RB_UNLIKELY((size_t)(pos - start) < 12)) return NULL;
-                    size_t elem_len = ((size_t)(rb->end - pos) + rb->deferred_bytes) - elem_start;
-                    pos = ob_put_container_len_rev(pos, elem_len);
+                } else {
+                    for (size_t j = len; j > 0; j--) {
+                        VALUE elem = items[j - 1];
+                        if (RB_UNLIKELY(!ob_is_msg(elem))) return NULL;
+                        ObMsg *em = (ObMsg *)RTYPEDDATA_DATA(elem);
+                        if (RB_UNLIKELY(em->schema_id != sub_id)) {
+                            if (RBASIC_CLASS(elem) == sub_schema->klass) {
+                                em->schema_id = sub_id;
+                            } else {
+                                return NULL;
+                            }
+                        }
+                        uint8_t *elem_pos_before = pos;
+                        size_t elem_def_before = RB_UNLIKELY(rb->blobs_len != 0) ? rb->deferred_bytes : 0;
+                        pos = ob_c_encode_object_body(rb, pos, start, end, sub_schema, em, depth + 2);
+                        if (RB_UNLIKELY(!pos)) return NULL;
+                        if (RB_UNLIKELY((size_t)(pos - start) < 12)) return NULL;
+                        size_t elem_len = (size_t)(elem_pos_before - pos);
+                        if (RB_UNLIKELY(rb->blobs_len != 0)) {
+                            elem_len += rb->deferred_bytes - elem_def_before;
+                        }
+                        pos = ob_put_container_len_rev(pos, elem_len);
+                    }
                 }
             } else if (ek == OB_CK_STRING) {
                 for (size_t j = len; j > 0; j--) {
                     int wrote = 0;
-                    pos = ob_c_write_str_fast(rb, pos, items[j - 1], 1, 0, &wrote);
+                    pos = ob_c_write_str_fast(rb, pos, start, end, items[j - 1], 1, 0, 24, &wrote);
                     if (RB_UNLIKELY(!pos)) return NULL;
                 }
             } else if (ek == OB_CK_UINT32) {
-                if (RB_UNLIKELY((size_t)(pos - start) < len * 5 + 24)) return NULL;
+                if (RB_UNLIKELY(len > OB_C_STACK_CAP || (size_t)(pos - start) < len * 9 + 24)) return NULL;
                 for (size_t j = len; j > 0; j--) {
                     VALUE iv = items[j - 1];
                     if (RB_UNLIKELY(!RB_FIXNUM_P(iv))) return NULL;
@@ -1168,14 +1378,17 @@ static uint8_t *ob_c_encode_object_body(
                 }
             } else {
                 for (size_t j = len; j > 0; j--) {
-                    pos = ob_c_write_scalar_payload_fast(rb, pos, ek, items[j - 1]);
+                    pos = ob_c_write_scalar_payload_fast(rb, pos, start, end, ek, items[j - 1]);
                     if (RB_UNLIKELY(!pos)) return NULL;
                 }
             }
-            if (RB_UNLIKELY((size_t)(pos - start) < (size_t)i * 12 + 32)) return NULL;
+            if (RB_UNLIKELY((size_t)(pos - start) < (size_t)(n - i) * 12 + 32)) return NULL;
             pos = ob_put_varint_rev(pos, (uint64_t)len);
             *--pos = f->elem_wt;
-            size_t body_len = ((size_t)(rb->end - pos) + rb->deferred_bytes) - start_w;
+            size_t body_len = (size_t)(pos_before - pos);
+            if (RB_UNLIKELY(rb->blobs_len != 0)) {
+                body_len += rb->deferred_bytes - def_before;
+            }
             pos = ob_put_container_len_rev(pos, body_len);
             break;
         }
@@ -1189,17 +1402,16 @@ static uint8_t *ob_c_encode_object_body(
     return pos;
 }
 
-static VALUE ob_crb_finish_to_str(ObCRevBuf *rb, VALUE root_obj) {
-    if (RB_LIKELY(rb->blobs_len == 0)) {
-        VALUE s = rb_str_new((const char *)rb->pos, (long)(rb->end - rb->pos));
-        RB_GC_GUARD(root_obj);
-        return s;
-    }
-    size_t total_len = ob_crb_written(rb);
+static OB_COLD_NOINLINE VALUE ob_crb_finish_with_blobs(
+    const ObCRevBuf *rb,
+    const uint8_t *pos,
+    VALUE root_obj
+) {
+    size_t buf_len = (size_t)(rb->end - pos);
+    size_t total_len = buf_len + rb->deferred_bytes;
     VALUE s = rb_str_new(NULL, (long)total_len);
     uint8_t *dst = (uint8_t *)RSTRING_PTR(s);
-    const uint8_t *buf_slice = rb->pos;
-    size_t buf_len = (size_t)(rb->end - rb->pos);
+    const uint8_t *buf_slice = pos;
     size_t buf_cursor = 0;
     size_t dst_cursor = 0;
 
@@ -1228,6 +1440,19 @@ static VALUE ob_crb_finish_to_str(ObCRevBuf *rb, VALUE root_obj) {
     return s;
 }
 
+static OB_ALWAYS_INLINE VALUE ob_crb_finish_to_str(
+    const ObCRevBuf *rb,
+    const uint8_t *pos,
+    VALUE root_obj
+) {
+    if (RB_LIKELY(rb->blobs_len == 0)) {
+        VALUE s = rb_str_new((const char *)pos, (long)(rb->end - pos));
+        RB_GC_GUARD(root_obj);
+        return s;
+    }
+    return ob_crb_finish_with_blobs(rb, pos, root_obj);
+}
+
 extern VALUE ob_rust_msg_to_omnibuf_fallback(int argc, const VALUE *argv, VALUE recv);
 
 VALUE ob_c_fast_msg_to_omnibuf(int argc, const VALUE *argv, VALUE recv) {
@@ -1237,15 +1462,16 @@ VALUE ob_c_fast_msg_to_omnibuf(int argc, const VALUE *argv, VALUE recv) {
         if (RB_LIKELY(schema_id < ob_c_schemas_len)) {
             const ObCSchema *schema = &ob_c_schemas[schema_id];
             if (RB_LIKELY(schema->fast_eligible)) {
+                uint8_t stack[OB_C_STACK_CAP];
+                uint8_t *const end = stack + OB_C_STACK_CAP;
                 ObCRevBuf rb;
-                rb.start = rb.stack;
-                rb.end = rb.stack + OB_C_STACK_CAP;
+                rb.start = stack;
+                rb.end = end;
                 rb.deferred_bytes = 0;
                 rb.blobs_len = 0;
-                uint8_t *pos = ob_c_encode_object_body(&rb, rb.end, schema, m, 0);
+                uint8_t *pos = ob_c_encode_object_body(&rb, end, stack, end, schema, m, 0);
                 if (RB_LIKELY(pos != NULL)) {
-                    rb.pos = pos;
-                    return ob_crb_finish_to_str(&rb, recv);
+                    return ob_crb_finish_to_str(&rb, pos, recv);
                 }
             }
         }
@@ -1257,21 +1483,25 @@ VALUE ob_c_try_encode_submsg_field(int64_t field_num, size_t schema_id, VALUE ob
     if (RB_UNLIKELY(field_num <= 0 || field_num > 536870911 || schema_id >= ob_c_schemas_len)) {
         return Qundef;
     }
+    uint8_t stack[OB_C_STACK_CAP];
+    uint8_t *const end = stack + OB_C_STACK_CAP;
     ObCRevBuf rb;
-    rb.start = rb.stack;
-    rb.end = rb.stack + OB_C_STACK_CAP;
+    rb.start = stack;
+    rb.end = end;
     rb.deferred_bytes = 0;
     rb.blobs_len = 0;
-    uint8_t *pos = ob_c_encode_subobj(&rb, rb.end, schema_id, obj, 1);
-    if (RB_UNLIKELY(!pos || (size_t)(pos - rb.start) < 20)) {
+    uint8_t *pos = ob_c_encode_subobj(&rb, end, stack, end, schema_id, obj, 1);
+    if (RB_UNLIKELY(!pos || (size_t)(pos - stack) < 20)) {
         return Qundef;
     }
-    size_t body_len = (size_t)(rb.end - pos) + rb.deferred_bytes;
+    size_t body_len = (size_t)(end - pos);
+    if (RB_UNLIKELY(rb.blobs_len != 0)) {
+        body_len += rb.deferred_bytes;
+    }
     pos = ob_put_container_len_rev(pos, body_len);
     uint64_t tag = ((uint64_t)field_num << 4) | 12ULL; /* WIRE_SUB_MSG = 12 */
     pos = ob_put_varint_rev(pos, tag);
-    rb.pos = pos;
-    return ob_crb_finish_to_str(&rb, obj);
+    return ob_crb_finish_to_str(&rb, pos, obj);
 }
 
 /* ============================================================================
