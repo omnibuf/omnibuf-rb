@@ -43,6 +43,35 @@ class BlindTest < Minitest::Test
     assert_includes json, '"field_4":3.4028235e+38'
   end
 
+  def test_float32_shortest_decimal_and_fixed_expansion
+    enc = OmniBuf::Encoder.new
+    enc.write_float32_field(1, [0xce8a5783].pack("V").unpack1("e"))
+    enc.write_float32_field(2, [0x5a0e1bca].pack("V").unpack1("e"))
+    enc.write_float32_field(3, [1e-6].pack("e").unpack1("e"))
+    enc.write_float32_field(4, [1e11].pack("e").unpack1("e"))
+    pkt = enc.finish
+
+    expected = '{"field_1":-1160495500,"field_2":10000000000000000,"field_3":0.000001,"field_4":100000000000}'
+    assert_equal expected, OmniBuf.decode_blind_json(pkt)
+    assert_equal(expected, OmniBuf.with_pure_ruby { OmniBuf.decode_blind_json(pkt) })
+
+    # Exact crucible regression payload containing field_13 = WireFloat32(0xce8a5783)
+    crucible_pkt = ["620383578ace3ccb1b0a8c4cb58df7d6b631"].pack("H*")
+    expected_crucible = '{"field_13":-1160495500,"field_1324950":3582286912342543500}'
+    assert_equal expected_crucible, OmniBuf.decode_blind_json(crucible_pkt)
+    assert_equal(expected_crucible, OmniBuf.with_pure_ruby { OmniBuf.decode_blind_json(crucible_pkt) })
+
+    # Verify allow_nan: true preserves identical canonical float formatting in both native and pure Ruby
+    enc_nan = OmniBuf::Encoder.new
+    enc_nan.write_float32_field(1, [0xce8a5783].pack("V").unpack1("e"))
+    enc_nan.write_float32_field(2, [0x5a0e1bca].pack("V").unpack1("e"))
+    enc_nan.write_float32_field(3, Float::NAN)
+    nan_pkt = enc_nan.finish
+    expected_nan = '{"field_1":-1160495500,"field_2":10000000000000000,"field_3":null}'
+    assert_equal expected_nan, OmniBuf.decode_blind_json(nan_pkt, allow_nan: true)
+    assert_equal(expected_nan, OmniBuf.with_pure_ruby { OmniBuf.decode_blind_json(nan_pkt, allow_nan: true) })
+  end
+
   def test_bytes_base64_in_blind_json
     enc = OmniBuf::Encoder.new
     enc.write_bytes_field(1, "\x01\x02\x03".b)

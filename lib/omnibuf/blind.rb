@@ -451,45 +451,43 @@ module OmniBuf
         return [val].pack("E") == Wire::NEG_ZERO_FLOAT64_BYTES ? "-0" : "0"
       end
 
-      abs_v = val.abs
-      if abs_v >= 1e-6 && abs_v < 1e21
-        return val.truncate.to_s if val.truncate == val && abs_v < 9_007_199_254_740_992.0
-
-        s = is_float32 ? Wire.format_float32_shortest(val) : val.to_s
-        return expand_scientific(s) if s.include?("e") || s.include?("E")
-
-        return strip_trailing_dot_zero(s)
-      end
-
-      is_float32 ? Wire.format_float32_shortest(val) : val.to_s
+      raw = is_float32 ? Wire.format_float32_shortest(val) : val.to_s
+      canonicalize_decimal_float(raw)
     end
 
-    def strip_trailing_dot_zero(s)
-      return s if s.include?("e") || s.include?("E") || !s.include?(".")
+    def canonicalize_decimal_float(raw)
+      neg = raw.start_with?("-")
+      body = neg ? raw.byteslice(1, raw.bytesize - 1) : raw
+      mant, exp_str = body.split(/[eE]/, 2)
+      raw_exp = exp_str ? exp_str.to_i : 0
 
-      s = s.sub(/0+\z/, "")
-      s.end_with?(".") ? s.chop : s
-    end
+      dot_idx = mant.index(".")
+      dot_pos = dot_idx || mant.length
+      digits = dot_idx ? mant.delete(".") : mant
 
-    def expand_scientific(s)
-      neg = s.start_with?("-")
-      body = neg ? s[1..] : s
-      mantissa, exp_str = body.split(/[eE]/, 2)
-      return s if exp_str.nil?
+      lead = 0
+      lead += 1 while lead < digits.length && digits.getbyte(lead) == 48
+      return neg ? "-0" : "0" if lead == digits.length
 
-      exp = exp_str.to_i
-      dot_idx = mantissa.index(".")
-      digits = dot_idx ? mantissa.delete(".") : mantissa
-      int_digits = dot_idx || mantissa.length
-      new_dot = int_digits + exp
+      sci_exp = raw_exp + dot_pos - lead - 1
+      end_idx = digits.length
+      end_idx -= 1 while end_idx > lead + 1 && digits.getbyte(end_idx - 1) == 48
+      sig = digits.byteslice(lead, end_idx - lead)
       prefix = neg ? "-" : ""
 
-      if new_dot <= 0
-        "#{prefix}0.#{"0" * (-new_dot)}#{digits}"
-      elsif new_dot >= digits.length
-        "#{prefix}#{digits}#{"0" * (new_dot - digits.length)}"
+      if sci_exp.between?(-6, 20)
+        point_pos = sci_exp + 1
+        if point_pos <= 0
+          "#{prefix}0.#{"0" * (-point_pos)}#{sig}"
+        elsif point_pos >= sig.length
+          "#{prefix}#{sig}#{"0" * (point_pos - sig.length)}"
+        else
+          "#{prefix}#{sig.byteslice(0, point_pos)}.#{sig.byteslice(point_pos, sig.length - point_pos)}"
+        end
       else
-        strip_trailing_dot_zero("#{prefix}#{digits[0, new_dot]}.#{digits[new_dot..]}")
+        mant_out = sig.length > 1 ? "#{sig.byteslice(0, 1)}.#{sig.byteslice(1, sig.length - 1)}" : sig
+        exp_sign = sci_exp >= 0 ? "e+" : "e"
+        "#{prefix}#{mant_out}#{exp_sign}#{sci_exp}"
       end
     end
 
