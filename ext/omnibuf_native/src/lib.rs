@@ -14,17 +14,17 @@ use omnibuf_core::wire::MAX_NESTING_DEPTH;
 use ruby_ffi::{
     ID, RB_PASS_KEYWORDS, VALUE, fast_qfalse, fast_qnil, fast_qtrue, fast_try_num2i64,
     fast_try_num2u64, gc_guard, intern_cstr, is_nil, ob_c_fast_msg_to_omnibuf,
-    ob_c_try_encode_submsg_field, ob_const_get, ob_define_method, ob_define_module,
-    ob_define_module_under, ob_define_msg_alloc_func, ob_define_opaque_alloc_func,
-    ob_define_singleton_method, ob_define_slot_getter, ob_define_slot_setter, ob_funcallv,
-    ob_funcallv_kw, ob_gc_register_mark_object, ob_hash_lookup, ob_hash_p, ob_id2sym,
-    ob_keyword_given_p, ob_msg_get_oneof_cases, ob_msg_get_slot, ob_msg_initialize_copy,
-    ob_msg_inspect, ob_msg_set_oneof_cases, ob_msg_set_schema_id, ob_msg_set_slot, ob_nil_p,
-    ob_obj_class, ob_opaque_buf_getter, ob_opaque_end_pos_getter, ob_opaque_has_inline_rep,
-    ob_opaque_init, ob_opaque_initialize_copy, ob_opaque_inspect, ob_opaque_reps_hash,
-    ob_opaque_set_rep_inline, ob_opaque_set_rep_str, ob_opaque_start_pos_getter, ob_qnil, ob_raise,
-    ob_rstring_is_binary, ob_rstring_len, ob_set_native_enabled, ob_string_p, ob_test,
-    ob_try_num2u64, ob_u64_to_num, rstring_bytes,
+    ob_c_fast_msg_unmarshal, ob_c_try_encode_submsg_field, ob_const_get, ob_define_method,
+    ob_define_module, ob_define_module_under, ob_define_msg_alloc_func,
+    ob_define_opaque_alloc_func, ob_define_singleton_method, ob_define_slot_getter,
+    ob_define_slot_setter, ob_funcallv, ob_funcallv_kw, ob_gc_register_mark_object, ob_hash_lookup,
+    ob_hash_p, ob_id2sym, ob_keyword_given_p, ob_msg_get_oneof_cases, ob_msg_get_slot,
+    ob_msg_initialize_copy, ob_msg_inspect, ob_msg_set_oneof_cases, ob_msg_set_schema_id,
+    ob_msg_set_slot, ob_nil_p, ob_obj_class, ob_opaque_buf_getter, ob_opaque_end_pos_getter,
+    ob_opaque_has_inline_rep, ob_opaque_init, ob_opaque_initialize_copy, ob_opaque_inspect,
+    ob_opaque_reps_hash, ob_opaque_set_rep_inline, ob_opaque_set_rep_str,
+    ob_opaque_start_pos_getter, ob_qnil, ob_raise, ob_rstring_is_binary, ob_rstring_len,
+    ob_set_native_enabled, ob_string_p, ob_test, ob_try_num2u64, ob_u64_to_num, rstring_bytes,
 };
 
 const DEFAULT_MAX_ELEMENTS: usize = 1_048_576;
@@ -264,7 +264,17 @@ pub unsafe extern "C" fn ob_rust_msg_to_omnibuf_fallback(
     }
 }
 
-unsafe extern "C" fn rb_fast_msg_unmarshal(argc: c_int, argv: *const VALUE, klass: VALUE) -> VALUE {
+/// Fallback decoder invoked from `ob_c_fast_msg_unmarshal` when the C fast path declines.
+///
+/// # Safety
+/// Must be called on the Ruby VM thread with a valid `klass` VALUE and `argv` pointing to
+/// at least `argc` valid Ruby VALUEs.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ob_rust_msg_unmarshal_fallback(
+    argc: c_int,
+    argv: *const VALUE,
+    klass: VALUE,
+) -> VALUE {
     if argc == 1
         && unsafe { ob_keyword_given_p() } == 0
         && NATIVE_ENABLED.load(Ordering::Relaxed)
@@ -1028,7 +1038,7 @@ unsafe extern "C" fn rb_install_fast_paths(_self: VALUE) -> VALUE {
         ob_define_method(
             m_msg_cm,
             c"unmarshal".as_ptr(),
-            rb_fast_msg_unmarshal as *const c_void,
+            ob_c_fast_msg_unmarshal as *const c_void,
             -1,
         );
 

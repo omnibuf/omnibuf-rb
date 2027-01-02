@@ -619,6 +619,9 @@ typedef struct {
     uint8_t bool_true_tag_len;
     uint16_t tag_u16;
     uint16_t bool_true_tag_u16;
+    uint8_t wire_type;
+    uint8_t _pad;
+    uint32_t field_num;
     uint32_t sub_schema_id;
 } ObCField;
 
@@ -628,12 +631,16 @@ typedef struct {
     uint32_t min_cap;
     uint8_t fast_eligible;
     uint8_t is_leaf;
+    uint8_t decode_fast_eligible;
+    uint8_t decode_lookup[64];
     ObCField *fields; /* pre-reversed field order so hot loops iterate forward 0..field_count */
 } ObCSchema;
 
 static ObCSchema *ob_c_schemas = NULL;
 static size_t ob_c_schemas_len = 0;
 static size_t ob_c_schemas_cap = 0;
+static VALUE ob_c_last_decode_klass = Qnil;
+static size_t ob_c_last_decode_schema_id = SIZE_MAX;
 
 void ob_c_schema_register(
     size_t schema_id,
@@ -655,6 +662,8 @@ void ob_c_schema_register(
             next[i].min_cap = 0;
             next[i].fast_eligible = 0;
             next[i].is_leaf = 0;
+            next[i].decode_fast_eligible = 0;
+            memset(next[i].decode_lookup, 0xFF, 64);
             next[i].fields = NULL;
         }
         ob_c_schemas = next;
@@ -673,12 +682,17 @@ void ob_c_schema_register(
     s->min_cap = min_cap;
     uint8_t eligible = (has_oneofs || has_long_tag) ? 0 : 1;
     uint8_t is_leaf = eligible;
+    uint8_t decode_eligible = (!has_oneofs && min_cap <= 32 && field_count <= 32) ? 1 : 0;
+    memset(s->decode_lookup, 0xFF, 64);
+    ob_c_last_decode_klass = Qnil;
+    ob_c_last_decode_schema_id = SIZE_MAX;
     if (field_count > 0) {
         s->fields = (ObCField *)malloc((size_t)field_count * sizeof(ObCField));
         if (!s->fields) {
             s->field_count = 0;
             s->fast_eligible = 0;
             s->is_leaf = 0;
+            s->decode_fast_eligible = 0;
             return;
         }
         for (uint32_t i = 0; i < field_count; i++) {
@@ -686,8 +700,14 @@ void ob_c_schema_register(
             if (f.kind == OB_CK_MAP) {
                 eligible = 0;
                 is_leaf = 0;
+                decode_eligible = 0;
             } else if (f.kind > OB_CK_BYTES) {
                 is_leaf = 0;
+            }
+            if (f.field_num < 64) {
+                s->decode_lookup[f.field_num] = (uint8_t)i;
+            } else {
+                decode_eligible = 0;
             }
             /* Pre-align 1-byte tags into the high byte of the 16-bit store for branchless tag writes. */
             if (f.tag_len == 1) {
@@ -701,6 +721,7 @@ void ob_c_schema_register(
     }
     s->fast_eligible = eligible;
     s->is_leaf = is_leaf;
+    s->decode_fast_eligible = decode_eligible;
 }
 
 #define OB_C_STACK_CAP 2048
@@ -1502,6 +1523,383 @@ VALUE ob_c_try_encode_submsg_field(int64_t field_num, size_t schema_id, VALUE ob
     uint64_t tag = ((uint64_t)field_num << 4) | 12ULL; /* WIRE_SUB_MSG = 12 */
     pos = ob_put_varint_rev(pos, tag);
     return ob_crb_finish_to_str(&rb, pos, obj);
+}
+
+/* ============================================================================
+ * Fast C-level schema decoder (falls back to Rust on any edge case)
+ * ============================================================================ */
+
+extern VALUE ob_rust_msg_unmarshal_fallback(int argc, const VALUE *argv, VALUE klass);
+
+#define OB_C_DECODE_MAX_DEPTH 32
+#define OB_C_DECODE_MAX_ELEMENTS 1048576
+
+static OB_ALWAYS_INLINE int ob_c_decode_varint(
+    const uint8_t * __restrict p,
+    const uint8_t * __restrict end,
+    uint64_t * __restrict val_out,
+    const uint8_t ** __restrict next_out
+) {
+    if (RB_UNLIKELY(p >= end)) return 0;
+    uint8_t b = *p;
+    if (RB_LIKELY((b & 1) != 0)) {
+        *val_out = (uint64_t)(b >> 1);
+        *next_out = p + 1;
+        return 1;
+    }
+    if ((b & 2) != 0) {
+        if (RB_UNLIKELY(p + 2 > end)) return 0;
+        uint16_t u;
+        memcpy(&u, p, 2);
+        *val_out = (uint64_t)(u >> 2);
+        *next_out = p + 2;
+        return 1;
+    }
+    if ((b & 4) != 0) {
+        if (RB_UNLIKELY(p + 4 > end)) return 0;
+        uint32_t u;
+        memcpy(&u, p, 4);
+        *val_out = (uint64_t)(u >> 3);
+        *next_out = p + 4;
+        return 1;
+    }
+    if (b == 0) {
+        if (RB_UNLIKELY(p + 9 > end)) return 0;
+        uint64_t u;
+        memcpy(&u, p + 1, 8);
+        *val_out = u;
+        *next_out = p + 9;
+        return 1;
+    }
+    return 0;
+}
+
+static OB_ALWAYS_INLINE int64_t ob_c_decode_zigzag(uint64_t n) {
+    return (int64_t)((n >> 1) ^ (uint64_t)(-(int64_t)(n & 1)));
+}
+
+static OB_ALWAYS_INLINE int ob_c_is_ascii(const uint8_t *p, size_t len) {
+    size_t i = 0;
+    while (i + 8 <= len) {
+        uint64_t w;
+        memcpy(&w, p + i, 8);
+        if (RB_UNLIKELY((w & 0x8080808080808080ULL) != 0)) return 0;
+        i += 8;
+    }
+    while (i < len) {
+        if (RB_UNLIKELY(p[i] >= 0x80)) return 0;
+        i++;
+    }
+    return 1;
+}
+
+static OB_ALWAYS_INLINE VALUE ob_c_default_value_for_field(uint8_t kind) {
+    switch (kind) {
+    case OB_CK_UINT32:
+    case OB_CK_UINT64:
+    case OB_CK_SINT32:
+    case OB_CK_SINT64:
+    case OB_CK_FIXED32:
+    case OB_CK_FIXED64:
+    case OB_CK_SFIXED32:
+    case OB_CK_SFIXED64:
+        return LONG2FIX(0);
+    case OB_CK_BOOL:
+        return Qfalse;
+    case OB_CK_FLOAT32:
+    case OB_CK_FLOAT64:
+        return DBL2NUM(0.0);
+    case OB_CK_STRING:
+        return ob_str_new_utf8_ascii((const uint8_t *)"", 0);
+    case OB_CK_BYTES:
+        return rb_str_new("", 0);
+    case OB_CK_SUBMSG:
+        return Qnil;
+    case OB_CK_ARRAY:
+        return rb_ary_new_capa(0);
+    default:
+        return Qundef;
+    }
+}
+
+static OB_ALWAYS_INLINE VALUE ob_c_read_scalar(
+    const uint8_t ** __restrict pp,
+    const uint8_t * __restrict end,
+    uint8_t kind
+) {
+    const uint8_t *p = *pp;
+    switch (kind) {
+    case OB_CK_UINT32: {
+        uint64_t v;
+        if (RB_UNLIKELY(!ob_c_decode_varint(p, end, &v, &p))) return Qundef;
+        *pp = p;
+        v &= 0xFFFFFFFFULL;
+        return LONG2FIX((long)v);
+    }
+    case OB_CK_UINT64: {
+        uint64_t v;
+        if (RB_UNLIKELY(!ob_c_decode_varint(p, end, &v, &p))) return Qundef;
+        *pp = p;
+        return RB_LIKELY(POSFIXABLE(v)) ? LONG2FIX((long)v) : rb_ull2inum(v);
+    }
+    case OB_CK_SINT32: {
+        uint64_t raw;
+        if (RB_UNLIKELY(!ob_c_decode_varint(p, end, &raw, &p))) return Qundef;
+        *pp = p;
+        int32_t v = (int32_t)ob_c_decode_zigzag(raw);
+        return LONG2FIX((long)v);
+    }
+    case OB_CK_SINT64: {
+        uint64_t raw;
+        if (RB_UNLIKELY(!ob_c_decode_varint(p, end, &raw, &p))) return Qundef;
+        *pp = p;
+        int64_t v = ob_c_decode_zigzag(raw);
+        return RB_LIKELY(FIXABLE(v)) ? LONG2FIX((long)v) : rb_ll2inum(v);
+    }
+    case OB_CK_BOOL: {
+        if (RB_UNLIKELY(p >= end)) return Qundef;
+        uint8_t b = *p++;
+        if (RB_UNLIKELY(b > 1)) return Qundef;
+        *pp = p;
+        return b ? Qtrue : Qfalse;
+    }
+    case OB_CK_FIXED32: {
+        if (RB_UNLIKELY(p + 4 > end)) return Qundef;
+        uint32_t v;
+        memcpy(&v, p, 4);
+        *pp = p + 4;
+        return LONG2FIX((long)v);
+    }
+    case OB_CK_FIXED64: {
+        if (RB_UNLIKELY(p + 8 > end)) return Qundef;
+        uint64_t v;
+        memcpy(&v, p, 8);
+        *pp = p + 8;
+        return RB_LIKELY(POSFIXABLE(v)) ? LONG2FIX((long)v) : rb_ull2inum(v);
+    }
+    case OB_CK_SFIXED32: {
+        if (RB_UNLIKELY(p + 4 > end)) return Qundef;
+        int32_t v;
+        memcpy(&v, p, 4);
+        *pp = p + 4;
+        return LONG2FIX((long)v);
+    }
+    case OB_CK_SFIXED64: {
+        if (RB_UNLIKELY(p + 8 > end)) return Qundef;
+        int64_t v;
+        memcpy(&v, p, 8);
+        *pp = p + 8;
+        return RB_LIKELY(FIXABLE(v)) ? LONG2FIX((long)v) : rb_ll2inum(v);
+    }
+    case OB_CK_FLOAT32: {
+        if (RB_UNLIKELY(p + 4 > end)) return Qundef;
+        float fv;
+        memcpy(&fv, p, 4);
+        *pp = p + 4;
+        return DBL2NUM((double)fv);
+    }
+    case OB_CK_FLOAT64: {
+        if (RB_UNLIKELY(p + 8 > end)) return Qundef;
+        double dv;
+        memcpy(&dv, p, 8);
+        *pp = p + 8;
+        return DBL2NUM(dv);
+    }
+    case OB_CK_STRING: {
+        uint64_t slen;
+        if (RB_UNLIKELY(!ob_c_decode_varint(p, end, &slen, &p))) return Qundef;
+        if (RB_UNLIKELY(slen > (uint64_t)(end - p))) return Qundef;
+        if (RB_UNLIKELY(!ob_c_is_ascii(p, (size_t)slen))) return Qundef;
+        *pp = p + (size_t)slen;
+        VALUE s = rb_utf8_str_new((const char *)p, (long)slen);
+        ENC_CODERANGE_SET(s, ENC_CODERANGE_7BIT);
+        return s;
+    }
+    case OB_CK_BYTES: {
+        uint64_t slen;
+        if (RB_UNLIKELY(!ob_c_decode_varint(p, end, &slen, &p))) return Qundef;
+        if (RB_UNLIKELY(slen > (uint64_t)(end - p))) return Qundef;
+        *pp = p + (size_t)slen;
+        return rb_str_new((const char *)p, (long)slen);
+    }
+    default:
+        return Qundef;
+    }
+}
+
+static VALUE ob_c_decode_new_object(
+    const uint8_t * __restrict p,
+    const uint8_t * __restrict end,
+    size_t schema_id,
+    int depth,
+    size_t *elements_used
+) {
+    if (RB_UNLIKELY(depth > OB_C_DECODE_MAX_DEPTH || schema_id >= ob_c_schemas_len)) {
+        return Qundef;
+    }
+    const ObCSchema *schema = &ob_c_schemas[schema_id];
+    if (RB_UNLIKELY(!schema->decode_fast_eligible)) {
+        return Qundef;
+    }
+
+    VALUE slots[32];
+    for (uint32_t i = 0; i < schema->min_cap; i++) {
+        slots[i] = Qnil;
+    }
+    uint32_t seen_mask = 0;
+
+    while (p < end) {
+        uint64_t tag;
+        if (RB_UNLIKELY(!ob_c_decode_varint(p, end, &tag, &p))) return Qundef;
+        uint64_t field_num = tag >> 4;
+        uint8_t wt = (uint8_t)(tag & 0x0FULL);
+        if (RB_UNLIKELY(field_num == 0 || field_num >= 64)) return Qundef;
+        uint8_t fidx = schema->decode_lookup[field_num];
+        if (RB_UNLIKELY(fidx == 0xFF)) return Qundef;
+
+        const ObCField *f = &schema->fields[fidx];
+        uint32_t bit = 1u << fidx;
+
+        if (f->kind == OB_CK_BOOL) {
+            if (RB_UNLIKELY(wt != 2 && wt != 3)) return Qundef; /* WIRE_BOOL_FALSE=2, TRUE=3 */
+            slots[f->slot_idx] = (wt == 3) ? Qtrue : Qfalse;
+            seen_mask |= bit;
+            continue;
+        }
+
+        if (RB_UNLIKELY(wt != f->wire_type)) return Qundef;
+
+        if (f->kind <= OB_CK_BYTES) {
+            VALUE v = ob_c_read_scalar(&p, end, f->kind);
+            if (RB_UNLIKELY(v == Qundef)) return Qundef;
+            slots[f->slot_idx] = v;
+            seen_mask |= bit;
+        } else if (f->kind == OB_CK_SUBMSG) {
+            if (RB_UNLIKELY((seen_mask & bit) != 0)) return Qundef;
+            uint64_t blen;
+            if (RB_UNLIKELY(!ob_c_decode_varint(p, end, &blen, &p))) return Qundef;
+            if (RB_UNLIKELY(blen > (uint64_t)(end - p))) return Qundef;
+            VALUE child = ob_c_decode_new_object(
+                p, p + (size_t)blen, (size_t)f->sub_schema_id, depth + 1, elements_used
+            );
+            if (RB_UNLIKELY(child == Qundef)) return Qundef;
+            p += (size_t)blen;
+            slots[f->slot_idx] = child;
+            seen_mask |= bit;
+        } else if (f->kind == OB_CK_ARRAY) {
+            if (RB_UNLIKELY((seen_mask & bit) != 0 || depth + 1 > OB_C_DECODE_MAX_DEPTH)) {
+                return Qundef;
+            }
+            uint64_t blen;
+            if (RB_UNLIKELY(!ob_c_decode_varint(p, end, &blen, &p))) return Qundef;
+            if (RB_UNLIKELY(blen > (uint64_t)(end - p) || blen < 2)) return Qundef;
+            const uint8_t *bp = p;
+            const uint8_t *bend = p + (size_t)blen;
+            p = bend;
+            if (RB_UNLIKELY(*bp++ != f->elem_wt)) return Qundef;
+            uint64_t count;
+            if (RB_UNLIKELY(!ob_c_decode_varint(bp, bend, &count, &bp))) return Qundef;
+            size_t rem = (size_t)(bend - bp);
+            if (count == 0) {
+                if (RB_UNLIKELY(rem != 0)) return Qundef;
+                slots[f->slot_idx] = rb_ary_new_capa(0);
+                seen_mask |= bit;
+                continue;
+            }
+            if (RB_UNLIKELY(count > 32 || count > rem)) return Qundef;
+            *elements_used += (size_t)count;
+            if (RB_UNLIKELY(*elements_used > OB_C_DECODE_MAX_ELEMENTS)) return Qundef;
+
+            VALUE vals[32];
+            if (f->elem_kind == OB_CK_SUBMSG) {
+                for (size_t i = 0; i < (size_t)count; i++) {
+                    uint64_t clen;
+                    if (RB_UNLIKELY(!ob_c_decode_varint(bp, bend, &clen, &bp))) return Qundef;
+                    if (RB_UNLIKELY(clen > (uint64_t)(bend - bp))) return Qundef;
+                    VALUE child = ob_c_decode_new_object(
+                        bp, bp + (size_t)clen, (size_t)f->sub_schema_id, depth + 1, elements_used
+                    );
+                    if (RB_UNLIKELY(child == Qundef)) return Qundef;
+                    bp += (size_t)clen;
+                    vals[i] = child;
+                }
+            } else if (f->elem_kind == OB_CK_UINT32) {
+                for (size_t i = 0; i < (size_t)count; i++) {
+                    uint64_t uv;
+                    if (RB_UNLIKELY(!ob_c_decode_varint(bp, bend, &uv, &bp))) return Qundef;
+                    vals[i] = LONG2FIX((long)(uv & 0xFFFFFFFFULL));
+                }
+            } else if (f->elem_kind == OB_CK_UINT64) {
+                for (size_t i = 0; i < (size_t)count; i++) {
+                    uint64_t uv;
+                    if (RB_UNLIKELY(!ob_c_decode_varint(bp, bend, &uv, &bp))) return Qundef;
+                    vals[i] = RB_LIKELY(POSFIXABLE(uv)) ? LONG2FIX((long)uv) : rb_ull2inum(uv);
+                }
+            } else {
+                for (size_t i = 0; i < (size_t)count; i++) {
+                    VALUE v = ob_c_read_scalar(&bp, bend, f->elem_kind);
+                    if (RB_UNLIKELY(v == Qundef)) return Qundef;
+                    vals[i] = v;
+                }
+            }
+            if (RB_UNLIKELY(bp != bend)) return Qundef;
+            slots[f->slot_idx] = rb_ary_new_from_values((long)count, vals);
+            seen_mask |= bit;
+        } else {
+            return Qundef;
+        }
+    }
+
+    uint32_t field_count = schema->field_count;
+    uint32_t all_mask = (field_count == 32) ? 0xFFFFFFFFu : ((1u << field_count) - 1u);
+    uint32_t missing = (~seen_mask) & all_mask;
+    while (missing != 0) {
+        uint32_t idx = (uint32_t)__builtin_ctz(missing);
+        missing &= missing - 1u;
+        const ObCField *f = &schema->fields[idx];
+        VALUE def_v = ob_c_default_value_for_field(f->kind);
+        if (RB_UNLIKELY(def_v == Qundef)) return Qundef;
+        slots[f->slot_idx] = def_v;
+    }
+
+    VALUE obj = ob_msg_alloc_with_slots(schema->klass, schema->min_cap, schema_id, slots);
+    RB_GC_GUARD(obj);
+    return obj;
+}
+
+VALUE ob_c_fast_msg_unmarshal(int argc, const VALUE *argv, VALUE klass) {
+    if (RB_LIKELY(argc == 1 && ob_c_native_enabled && RB_TYPE_P(argv[0], T_STRING))) {
+        size_t schema_id = SIZE_MAX;
+        if (RB_LIKELY(klass == ob_c_last_decode_klass && ob_c_last_decode_schema_id < ob_c_schemas_len)) {
+            schema_id = ob_c_last_decode_schema_id;
+        } else {
+            for (size_t i = 0; i < ob_c_schemas_len; i++) {
+                if (ob_c_schemas[i].klass == klass) {
+                    schema_id = i;
+                    ob_c_last_decode_klass = klass;
+                    ob_c_last_decode_schema_id = i;
+                    break;
+                }
+            }
+        }
+        if (RB_LIKELY(schema_id != SIZE_MAX && ob_c_schemas[schema_id].decode_fast_eligible)) {
+            VALUE raw_v = argv[0];
+            size_t len = (size_t)RSTRING_LEN(raw_v);
+            if (RB_LIKELY(len <= OB_C_STACK_CAP)) {
+                uint8_t stack[OB_C_STACK_CAP];
+                if (len > 0) {
+                    memcpy(stack, RSTRING_PTR(raw_v), len);
+                }
+                RB_GC_GUARD(raw_v);
+                size_t elements_used = 0;
+                VALUE obj = ob_c_decode_new_object(stack, stack + len, schema_id, 0, &elements_used);
+                if (RB_LIKELY(obj != Qundef)) {
+                    return obj;
+                }
+            }
+        }
+    }
+    return ob_rust_msg_unmarshal_fallback(argc, argv, klass);
 }
 
 /* ============================================================================

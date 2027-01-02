@@ -142,6 +142,7 @@ impl FieldKind {
 
 #[derive(Clone, Debug)]
 pub struct FieldDef {
+    pub field_num: u32,
     pub slot_idx: u32,
     pub attr_sym: VALUE,
     pub oneof_sym: Option<VALUE>,
@@ -467,6 +468,7 @@ pub fn define_schema_fields(schema_id: usize, fields_ary: VALUE) -> Result<(), N
         }
 
         fields.push(FieldDef {
+            field_num: number,
             slot_idx,
             attr_sym,
             oneof_sym,
@@ -508,6 +510,9 @@ pub fn define_schema_fields(schema_id: usize, fields_ary: VALUE) -> Result<(), N
                 bool_true_tag_len: f.bool_true_tag_len,
                 tag_u16,
                 bool_true_tag_u16,
+                wire_type: f.kind.wire_type(),
+                _pad: 0,
+                field_num: f.field_num,
                 sub_schema_id,
             }
         })

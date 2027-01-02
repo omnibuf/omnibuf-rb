@@ -131,6 +131,9 @@ pub struct ObCField {
     pub bool_true_tag_len: u8,
     pub tag_u16: u16,
     pub bool_true_tag_u16: u16,
+    pub wire_type: u8,
+    pub _pad: u8,
+    pub field_num: u32,
     pub sub_schema_id: u32,
 }
 
@@ -147,6 +150,7 @@ unsafe extern "C" {
         field_count: u32,
     );
     pub fn ob_c_fast_msg_to_omnibuf(argc: c_int, argv: *const VALUE, recv: VALUE) -> VALUE;
+    pub fn ob_c_fast_msg_unmarshal(argc: c_int, argv: *const VALUE, klass: VALUE) -> VALUE;
     pub fn ob_c_try_encode_submsg_field(field_num: i64, schema_id: usize, obj: VALUE) -> VALUE;
 
     pub fn ob_qnil() -> VALUE;
