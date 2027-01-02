@@ -13,29 +13,29 @@
       "results": [
         {
           "name": "OmniBuf (Native Rust Ext)",
-          "nsPerOp": 233,
-          "opsPerSec": 4299233,
+          "nsPerOp": 231,
+          "opsPerSec": 4329863,
           "wireBytes": 365,
           "highlight": true,
           "baseline": true
         },
         {
           "name": "OmniBuf (Pure Ruby)",
-          "nsPerOp": 28057,
-          "opsPerSec": 35642,
+          "nsPerOp": 28772,
+          "opsPerSec": 34756,
           "wireBytes": 365,
           "highlight": true
         },
         {
           "name": "google-protobuf (C ext)",
-          "nsPerOp": 548,
-          "opsPerSec": 1825964,
+          "nsPerOp": 552,
+          "opsPerSec": 1810231,
           "wireBytes": 341
         },
         {
           "name": "JSON (stdlib)",
-          "nsPerOp": 1218,
-          "opsPerSec": 820965,
+          "nsPerOp": 1205,
+          "opsPerSec": 829869,
           "wireBytes": 803
         }
       ]
@@ -47,26 +47,26 @@
       "results": [
         {
           "name": "OmniBuf (Native Rust Ext)",
-          "nsPerOp": 2600,
-          "opsPerSec": 384569,
+          "nsPerOp": 2523,
+          "opsPerSec": 396398,
           "highlight": true,
           "baseline": true
         },
         {
           "name": "OmniBuf (Pure Ruby)",
-          "nsPerOp": 55898,
-          "opsPerSec": 17890,
+          "nsPerOp": 55230,
+          "opsPerSec": 18106,
           "highlight": true
         },
         {
           "name": "google-protobuf (C ext)",
-          "nsPerOp": 11068,
-          "opsPerSec": 90349
+          "nsPerOp": 10966,
+          "opsPerSec": 91187
         },
         {
           "name": "JSON (stdlib)",
-          "nsPerOp": 4127,
-          "opsPerSec": 242322
+          "nsPerOp": 4073,
+          "opsPerSec": 245510
         }
       ]
     },
@@ -77,26 +77,26 @@
       "results": [
         {
           "name": "OmniBuf (Native Rust Ext)",
-          "nsPerOp": 441,
-          "opsPerSec": 2267703,
+          "nsPerOp": 421,
+          "opsPerSec": 2376933,
           "highlight": true,
           "baseline": true
         },
         {
           "name": "OmniBuf (Pure Ruby)",
-          "nsPerOp": 11677,
-          "opsPerSec": 85642,
+          "nsPerOp": 11666,
+          "opsPerSec": 85721,
           "highlight": true
         },
         {
           "name": "google-protobuf (C ext)",
-          "nsPerOp": 2309,
-          "opsPerSec": 433138
+          "nsPerOp": 2253,
+          "opsPerSec": 443771
         },
         {
           "name": "JSON (stdlib)",
-          "nsPerOp": 2990,
-          "opsPerSec": 334395
+          "nsPerOp": 2949,
+          "opsPerSec": 339054
         }
       ]
     },
@@ -107,26 +107,26 @@
       "results": [
         {
           "name": "OmniBuf (Native Rust Ext)",
-          "nsPerOp": 732,
-          "opsPerSec": 1366166,
+          "nsPerOp": 740,
+          "opsPerSec": 1351692,
           "highlight": true,
           "baseline": true
         },
         {
           "name": "OmniBuf (Pure Ruby)",
-          "nsPerOp": 31112,
-          "opsPerSec": 32142,
+          "nsPerOp": 30991,
+          "opsPerSec": 32268,
           "highlight": true
         },
         {
           "name": "google-protobuf (C ext)",
-          "nsPerOp": 3164,
-          "opsPerSec": 316034
+          "nsPerOp": 3106,
+          "opsPerSec": 321944
         },
         {
           "name": "JSON (stdlib)",
-          "nsPerOp": 4521,
-          "opsPerSec": 221210
+          "nsPerOp": 4465,
+          "opsPerSec": 223974
         }
       ]
     },
@@ -137,29 +137,29 @@
       "results": [
         {
           "name": "OmniBuf (Native Rust Ext)",
-          "nsPerOp": 1820,
-          "opsPerSec": 549368,
+          "nsPerOp": 1670,
+          "opsPerSec": 598821,
           "wireBytes": 39255,
           "highlight": true,
           "baseline": true
         },
         {
           "name": "OmniBuf (Pure Ruby)",
-          "nsPerOp": 38420,
-          "opsPerSec": 26028,
+          "nsPerOp": 37692,
+          "opsPerSec": 26531,
           "wireBytes": 39255,
           "highlight": true
         },
         {
           "name": "google-protobuf (C ext)",
-          "nsPerOp": 3067,
-          "opsPerSec": 326017,
+          "nsPerOp": 3064,
+          "opsPerSec": 326396,
           "wireBytes": 39227
         },
         {
           "name": "JSON (stdlib)",
-          "nsPerOp": 6720,
-          "opsPerSec": 148816,
+          "nsPerOp": 6341,
+          "opsPerSec": 157703,
           "wireBytes": 39681
         }
       ]
@@ -171,26 +171,26 @@
       "results": [
         {
           "name": "OmniBuf (Native Rust Ext)",
-          "nsPerOp": 3142,
-          "opsPerSec": 318297,
+          "nsPerOp": 3017,
+          "opsPerSec": 331417,
           "highlight": true,
           "baseline": true
         },
         {
           "name": "OmniBuf (Pure Ruby)",
-          "nsPerOp": 37499,
-          "opsPerSec": 26668,
+          "nsPerOp": 36856,
+          "opsPerSec": 27133,
           "highlight": true
         },
         {
           "name": "google-protobuf (C ext)",
-          "nsPerOp": 8450,
-          "opsPerSec": 118346
+          "nsPerOp": 8313,
+          "opsPerSec": 120292
         },
         {
           "name": "JSON (stdlib)",
-          "nsPerOp": 15465,
-          "opsPerSec": 64661
+          "nsPerOp": 18041,
+          "opsPerSec": 55430
         }
       ]
     }
